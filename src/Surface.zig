@@ -4588,10 +4588,12 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
     return true;
 }
 
-/// Open target in the configured link editor (or `$VISUAL`/`$EDITOR`) if
-/// it is a regular text file. Returns true if the editor was started.
-/// Errors are logged and reported as false so the caller can fall back to
-/// the normal opener.
+/// Open target in the configured `link-editor` if it is a regular text
+/// file. Returns true if the editor was started. Without `link-editor`
+/// (`$VISUAL` and `$EDITOR` are not used), or on any error, which is
+/// logged, it returns false so the caller can fall back to the normal
+/// opener. The editor gets `/dev/null` as stdin, so a terminal editor
+/// started by mistake cannot read from the terminal that launched Ghostty.
 fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
     var arena: ArenaAllocator = .init(self.alloc);
     defer arena.deinit();
@@ -4611,7 +4613,10 @@ fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
         target.line,
         target.column,
     });
-    internal_os.spawnDetached(argv, .{ .log_stderr = false }) catch |err| {
+    internal_os.spawnDetached(argv, .{
+        .log_stderr = false,
+        .ignore_stdin = true,
+    }) catch |err| {
         log.warn("failed to start link editor err={}", .{err});
         return false;
     };
@@ -4638,7 +4643,7 @@ fn linkEditorArgv(
             break :direct args;
         },
         .shell => |v| try link_target.splitCommand(io, alloc, v),
-    } else try link_target.editorFromEnv(io, alloc, global.environ()) orelse return null;
+    } else return null;
     if (editor.len == 0) return null;
 
     return try link_target.editorArgv(

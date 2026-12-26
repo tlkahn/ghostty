@@ -51,6 +51,10 @@ pub const SpawnDetachedOptions = struct {
     /// When false, stderr is discarded and the child is reaped as soon as
     /// it exits.
     log_stderr: bool = true,
+    /// Give the child `/dev/null` as stdin instead of Ghostty's own. A
+    /// GUI-launched Ghostty may have the terminal that started it as stdin,
+    /// and a terminal editor started from a link must not read from it.
+    ignore_stdin: bool = false,
 };
 
 /// Spawn argv without a shell and without waiting for it. Output on stdout
@@ -102,6 +106,7 @@ fn spawnChild(
     opts: SpawnDetachedOptions,
 ) !std.process.Child {
     var spawn_opts: std.process.SpawnOptions = .{ .argv = argv };
+    spawn_opts.stdin = if (opts.ignore_stdin) .ignore else .inherit;
     // Ignore anything from stdout. This must be set before spawning the
     // process.
     spawn_opts.stdout = .ignore;
@@ -188,6 +193,48 @@ test "spawnDetached: spawn error" {
     // The reaper thread frees its handoff when it ends: if it never did,
     // the testing allocator would report a leak.
     try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+}
+
+test "spawnDetached: stdin from /dev/null" {
+    switch (builtin.target.os.tag) {
+        .windows, .ios => return error.SkipZigTest,
+        else => {},
+    }
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // The child only compares its stdin with /dev/null and never reads it.
+    // It writes the answer to a temporary file and renames it, so the file
+    // is never seen half written.
+    const script = try std.fmt.allocPrint(
+        alloc,
+        "if [ /dev/fd/0 -ef /dev/null ]; then echo null; else echo other; fi > '{0s}/out.tmp' && mv '{0s}/out.tmp' '{0s}/out'",
+        .{dir},
+    );
+    defer alloc.free(script);
+    try spawnDetached(&.{ "/bin/sh", "-c", script }, .{
+        .log_stderr = false,
+        .ignore_stdin = true,
+    });
+
+    var waited: u32 = 0;
+    const out = while (true) : (waited += 50) {
+        if (tmp.dir.readFileAlloc(io, "out", alloc, .limited(64))) |data| {
+            break data;
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                if (waited >= 2000) return error.TestTimedOut;
+                try io.sleep(.fromMilliseconds(50), .awake);
+            },
+            else => return err,
+        }
+    };
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("null\n", out);
 }
 
 fn reaperThread(io: std.Io, alloc: Allocator, handoff: *Handoff) void {

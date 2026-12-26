@@ -456,36 +456,6 @@ fn lostOuterQuotes(s: []const u8) bool {
     return first + 1 == s.len or std.ascii.isWhitespace(s[first + 1]);
 }
 
-/// The editor from `$VISUAL`, then `$EDITOR`, split into argv, or null.
-pub fn editorFromEnv(io: std.Io, alloc: Allocator, environ: std.process.Environ) SplitError!?[]const []const u8 {
-    var values: [2]?[]u8 = .{ null, null };
-    defer for (values) |v| if (v) |value| alloc.free(value);
-    for ([_][]const u8{ "VISUAL", "EDITOR" }, &values) |key, *out| {
-        out.* = environ.getAlloc(alloc, key) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-    }
-    return editorFromValues(io, alloc, values[0], values[1]);
-}
-
-/// The editor from the values of `$VISUAL` and `$EDITOR`, split into
-/// argv, or null. An unset or blank `$VISUAL` falls back to `$EDITOR`.
-pub fn editorFromValues(
-    io: std.Io,
-    alloc: Allocator,
-    visual: ?[]const u8,
-    editor: ?[]const u8,
-) SplitError!?[]const []const u8 {
-    for ([_]?[]const u8{ visual, editor }) |maybe| {
-        const value = maybe orelse continue;
-        const argv = try splitCommand(io, alloc, value);
-        if (argv.len > 0) return argv;
-        alloc.free(argv);
-    }
-    return null;
-}
-
 /// Position templates chosen by editor basename when none is configured.
 const presets = [_]struct { names: []const []const u8, template: []const u8 }{
     .{ .names = &.{ "subl", "sublime_text", "zed" }, .template = "{path}:{line}:{column}" },
@@ -1038,7 +1008,6 @@ test "tokenize: unmatched quote" {
     try testing.expectError(error.UnmatchedQuote, tokenize(alloc, "'a"));
     try testing.expectError(error.UnmatchedQuote, tokenize(alloc, "\"a\\\""));
     try testing.expectError(error.UnmatchedQuote, splitCommand(io, alloc, "ed 'x"));
-    try testing.expectError(error.UnmatchedQuote, editorFromValues(io, alloc, "subl 'x", "vim"));
     try testing.expectError(error.UnmatchedQuote, editorArgv(alloc, &.{"ed"}, "'{path}", .{ .abs_path = "/a" }));
 }
 
@@ -1123,47 +1092,4 @@ test "editorArgv" {
         &.{ "code", "-g", "/p/a b.md:12:5" },
         try editorArgv(alloc, &.{"code"}, "-g\" \"{path}:{line}:{column}", t),
     );
-}
-
-test "editorFromValues" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const io = testing.io;
-
-    try expectArgv(&.{"subl"}, (try editorFromValues(io, alloc, "subl", "vim")).?);
-    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, "", "vim")).?);
-    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, "   ", "vim")).?);
-    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, null, "vim")).?);
-    try expectArgv(&.{ "code", "-w", "-n" }, (try editorFromValues(io, alloc, "code -w -n", null)).?);
-    try testing.expect(try editorFromValues(io, alloc, null, null) == null);
-    try testing.expect(try editorFromValues(io, alloc, "", "") == null);
-}
-
-test "editorFromEnv" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    // On Windows the environment block cannot be made up.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
-    const Case = struct { visual: ?[]const u8, editor: ?[]const u8, expected: ?[]const []const u8 };
-    const cases = [_]Case{
-        .{ .visual = "subl -w", .editor = "vim", .expected = &.{ "subl", "-w" } },
-        .{ .visual = null, .editor = "vim", .expected = &.{"vim"} },
-        .{ .visual = "", .editor = "vim", .expected = &.{"vim"} },
-        .{ .visual = null, .editor = null, .expected = null },
-    };
-    for (cases) |c| {
-        var map: std.process.Environ.Map = .init(alloc);
-        try map.put("HOME", "/home/x");
-        if (c.visual) |v| try map.put("VISUAL", v);
-        if (c.editor) |v| try map.put("EDITOR", v);
-        const environ: std.process.Environ = .{ .block = try map.createPosixBlock(alloc, .{}) };
-        const result = try editorFromEnv(testing.io, alloc, environ);
-        if (c.expected) |e| {
-            try expectArgv(e, result orelse return error.TestExpectedEditor);
-        } else try testing.expect(result == null);
-    }
 }

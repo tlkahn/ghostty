@@ -1510,20 +1510,19 @@ link: RepeatableLink = .{},
 /// archive, font, database or compiled type, and its first 8 KiB has no NUL
 /// byte and is valid UTF-8. Script files (`.py`, `.sh`, ...) open in the
 /// editor rather than being blocked. An existing file or folder that the
-/// editor does not take (images, audio, PDFs, folders, or any file when no
-/// editor is found or it fails to start) goes to the system opener as its
-/// resolved absolute path, without the position: `report.pdf:12` opens
-/// `report.pdf`. URLs and text that names no existing file are passed on
-/// unchanged.
+/// editor does not take (images, audio, PDFs, folders, or any file when
+/// `link-editor` is not set or fails to start) goes to the system opener
+/// as its resolved absolute path, without the position: `report.pdf:12`
+/// opens `report.pdf`. URLs and text that names no existing file are passed
+/// on unchanged.
 ///
 /// The value is a program and optional fixed arguments. Words are split on
 /// spaces. Single quotes keep text as is, double quotes group words and
 /// allow `\"` and `\\` inside, and outside quotes a backslash escapes the
 /// next character (`\ ` for a space). A quote that is never closed is an
 /// error: no editor is used, the link goes to the system opener, and a
-/// warning is logged. The same rules apply to `$VISUAL` and `$EDITOR`. A
-/// bare name such as `subl` is looked up in Ghostty's own `PATH`, so an
-/// absolute path is the safest choice.
+/// warning is logged. A bare name such as `subl` is looked up in Ghostty's
+/// own `PATH`, so an absolute path is the safest choice.
 ///
 /// Quoting: a path with spaces can be given in any of these forms:
 ///
@@ -1542,15 +1541,17 @@ link: RepeatableLink = .{},
 /// first, and the whole value is used as one path only if the first word is
 /// not an executable file and the whole value is one.
 ///
-/// If this is not set, `$VISUAL` and then `$EDITOR` from Ghostty's own
-/// process environment are used. Apps started from the Dock or Finder on
-/// macOS do not inherit your shell's environment, so set `link-editor`
-/// explicitly there (or use `launchctl setenv EDITOR ...`). If no editor is
-/// found, text files open with the system opener as before.
+/// If this is not set, no editor is started and text files open with the
+/// system opener, as in upstream Ghostty. `$VISUAL` and `$EDITOR` are not
+/// used: they usually name a terminal editor, which cannot run without a
+/// terminal.
 ///
 /// Terminal editors (vim, nvim, helix) need a terminal. Use a wrapper that
 /// opens one, for example `link-editor = open -na Ghostty --args -e nvim`
-/// with `link-editor-position = +{line} {path}`.
+/// with `link-editor-position = +{line} {path}`. The editor's stdin is
+/// `/dev/null`, so a terminal editor set here without a wrapper cannot read
+/// from the terminal that launched Ghostty: it quits at once or waits in
+/// the background with no window.
 @"link-editor": ?Command = null,
 
 /// The arguments that pass the file and position to `link-editor`. They are
