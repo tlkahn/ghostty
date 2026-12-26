@@ -1491,6 +1491,59 @@ link: RepeatableLink = .{},
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
 
+/// The editor used to open text files from clicked links. (Local patch, not
+/// in upstream Ghostty.)
+///
+/// When a clicked link resolves to an existing regular text file, Ghostty
+/// starts this editor directly (no shell) at the link's position instead of
+/// handing the link to the system opener. This applies to matched paths such
+/// as `src/main.zig`, `docs/a.md:12` or `lib/x.rb:35:7` (relative paths are
+/// joined with the terminal's working directory) and to OSC 8 `file://`
+/// hyperlinks whose host is empty, `localhost` or this machine. The position
+/// is taken from a `:line[:column]` suffix or, for OSC 8, from a `#L12`,
+/// `#L12C5` or `#12` fragment; it defaults to line 1, column 1.
+///
+/// A file counts as text if its extension is not a known media, document,
+/// archive, font, database or compiled type, and its first 8 KiB has no NUL
+/// byte and is valid UTF-8. Anything else (images, audio, PDFs, folders,
+/// URLs, missing files) is opened as before. Script files (`.py`, `.sh`, ...)
+/// open in the editor rather than being blocked.
+///
+/// The value is a program and optional fixed arguments. Words are split on
+/// spaces, and double or single quotes group words, for example
+/// `'/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n`. An
+/// absolute path with spaces and no arguments can be given as is, e.g.
+/// `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"`.
+/// A bare name such as `subl` is looked up in Ghostty's own `PATH`, so an
+/// absolute path is the safest choice.
+///
+/// If this is not set, `$VISUAL` and then `$EDITOR` from Ghostty's own
+/// process environment are used. Apps started from the Dock or Finder on
+/// macOS do not inherit your shell's environment, so set `link-editor`
+/// explicitly there (or use `launchctl setenv EDITOR ...`). If no editor is
+/// found, text files open with the system opener as before.
+///
+/// Terminal editors (vim, nvim, helix) need a terminal. Use a wrapper that
+/// opens one, for example `link-editor = open -na Ghostty --args -e nvim`
+/// with `link-editor-position = +{line} {path}`.
+@"link-editor": ?Command = null,
+
+/// The arguments that pass the file and position to `link-editor`. They are
+/// appended after the editor's own arguments and split the same way. In each
+/// argument, `{path}` is replaced by the absolute file path, `{line}` by the
+/// line and `{column}` by the column (both default to 1). (Local patch, not
+/// in upstream Ghostty.)
+///
+/// If this is not set, a preset is chosen by the editor's file name:
+///
+///   * `subl`, `zed`: `{path}:{line}:{column}`
+///   * `code`, `cursor`, `codium`: `-g {path}:{line}:{column}`
+///   * `emacs`, `emacsclient`: `+{line}:{column} {path}`
+///   * `mate`: `-l {line}:{column} {path}`
+///   * `bbedit`: `+{line} {path}`
+///   * any other editor: `{path}`
+@"link-editor-position": ?[:0]const u8 = null,
+
 /// Whether to start the window in a maximized state. This setting applies
 /// to new windows and does not apply to tabs, splits, etc. However, this setting
 /// will apply to all new windows, not just the first one.

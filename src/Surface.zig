@@ -35,6 +35,7 @@ const Duration = configpkg.Config.Duration;
 const input = @import("input.zig");
 const App = @import("App.zig");
 const internal_os = @import("os/main.zig");
+const link_target = internal_os.link_target;
 const inspectorpkg = @import("inspector/main.zig");
 const SurfaceMouse = @import("surface_mouse.zig");
 const ProcessInfo = @import("pty.zig").ProcessInfo;
@@ -346,6 +347,8 @@ const DerivedConfig = struct {
     links: []DerivedConfig.Link,
     link_osc8: bool,
     link_previews: configpkg.LinkPreviews,
+    link_editor: ?configpkg.Command,
+    link_editor_position: ?[:0]const u8,
     scroll_to_bottom: configpkg.Config.ScrollToBottom,
     notify_on_command_finish: configpkg.Config.NotifyOnCommandFinish,
     notify_on_command_finish_action: configpkg.Config.NotifyOnCommandFinishAction,
@@ -427,6 +430,8 @@ const DerivedConfig = struct {
             .links = links,
             .link_osc8 = config.@"link-osc8",
             .link_previews = config.@"link-previews",
+            .link_editor = if (config.@"link-editor") |cmd| try cmd.clone(alloc) else null,
+            .link_editor_position = if (config.@"link-editor-position") |v| try alloc.dupeSentinel(u8, v, 0) else null,
             .scroll_to_bottom = config.@"scroll-to-bottom",
             .notify_on_command_finish = config.@"notify-on-command-finish",
             .notify_on_command_finish_action = config.@"notify-on-command-finish-action",
@@ -2185,29 +2190,6 @@ pub fn pwd(
     defer self.renderer_state.mutex.unlock(global.io());
     const terminal_pwd = self.io.terminal.getPwd() orelse return null;
     return try alloc.dupe(u8, terminal_pwd);
-}
-
-/// Resolves a relative file path to an absolute path using the terminal's pwd.
-fn resolvePathForOpening(
-    self: *Surface,
-    path: []const u8,
-) Allocator.Error!?[]const u8 {
-    if (!std.fs.path.isAbsolute(path)) {
-        const terminal_pwd = self.io.terminal.getPwd() orelse {
-            return null;
-        };
-
-        const resolved = try std.fs.path.resolve(self.alloc, &.{ terminal_pwd, path });
-
-        std.Io.Dir.accessAbsolute(global.io(), resolved, .{}) catch {
-            self.alloc.free(resolved);
-            return null;
-        };
-
-        return resolved;
-    }
-
-    return null;
 }
 
 /// Returns the x/y coordinate of where the IME (Input Method Editor)
@@ -4560,10 +4542,19 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
             });
             defer self.alloc.free(str);
 
-            const resolved_path = try self.resolvePathForOpening(str);
-            defer if (resolved_path) |p| self.alloc.free(p);
+            const target = try link_target.resolve(
+                global.io(),
+                self.alloc,
+                self.io.terminal.getPwd(),
+                str,
+            );
+            defer if (target) |t| t.deinit(self.alloc);
 
-            const url_to_open = resolved_path orelse str;
+            if (target) |t| if (self.openInLinkEditor(t)) return true;
+
+            // Binaries and folders get the resolved absolute path (with any
+            // position suffix removed); anything else is passed on as is.
+            const url_to_open = if (target) |t| t.abs_path else str;
             try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
         },
 
@@ -4572,11 +4563,74 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
                 log.warn("failed to get URI for OSC8 hyperlink", .{});
                 return false;
             };
+
+            // Local text files open in the link editor. Everything else
+            // (other schemes, remote hosts, binaries, missing files) goes
+            // through the apprt's untrusted URL policy unchanged.
+            if (try link_target.fromFileUri(global.io(), self.alloc, uri)) |t| {
+                defer t.deinit(self.alloc);
+                if (self.openInLinkEditor(t)) return true;
+            }
+
             try self.openUrl(.{ .kind = .osc8, .url = uri });
         },
     }
 
     return true;
+}
+
+/// Open target in the configured link editor (or `$VISUAL`/`$EDITOR`) if
+/// it is a regular text file. Returns true if the editor was started.
+/// Errors are logged and reported as false so the caller can fall back to
+/// the normal opener.
+fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
+    const io = global.io();
+    if (!link_target.isTextFile(io, target.abs_path)) return false;
+
+    var arena: ArenaAllocator = .init(self.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const argv = self.linkEditorArgv(alloc, target) catch |err| {
+        log.warn("failed to build link editor command err={}", .{err});
+        return false;
+    } orelse return false;
+
+    log.info("opening link in editor editor={s} path={s} line={?d} column={?d}", .{
+        argv[0],
+        target.abs_path,
+        target.line,
+        target.column,
+    });
+    internal_os.spawnDetached(argv) catch |err| {
+        log.warn("failed to start link editor err={}", .{err});
+        return false;
+    };
+    return true;
+}
+
+fn linkEditorArgv(
+    self: *Surface,
+    alloc: Allocator,
+    target: link_target.Target,
+) Allocator.Error!?[]const []const u8 {
+    const io = global.io();
+    const editor: []const []const u8 = if (self.config.link_editor) |cmd| switch (cmd) {
+        .direct => |v| direct: {
+            const args = try alloc.alloc([]const u8, v.len);
+            for (v, args) |arg, *out| out.* = arg;
+            break :direct args;
+        },
+        .shell => |v| try link_target.splitCommand(io, alloc, v),
+    } else try link_target.editorFromEnv(io, alloc, global.environ()) orelse return null;
+    if (editor.len == 0) return null;
+
+    return try link_target.editorArgv(
+        alloc,
+        editor,
+        self.config.link_editor_position,
+        target,
+    );
 }
 
 fn openUrl(

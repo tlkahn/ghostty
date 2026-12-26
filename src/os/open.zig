@@ -31,17 +31,27 @@ pub fn open(
         }
     }
 
-    var spawn_opts: std.process.SpawnOptions = switch (builtin.target.os.tag) {
-        .linux, .freebsd => .{ .argv = &.{ "xdg-open", url } },
-        .windows => .{ .argv = &.{ "rundll32", "url.dll,FileProtocolHandler", url } },
+    const argv: []const []const u8 = switch (builtin.target.os.tag) {
+        .linux, .freebsd => &.{ "xdg-open", url },
+        .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
         .macos => switch (kind) {
-            .text => .{ .argv = &.{ "open", "-t", url } },
-            .html => .{ .argv = &.{ "open", url } },
+            .text => &.{ "open", "-t", url },
+            .html => &.{ "open", url },
             .unknown, .osc8 => unreachable,
         },
         .ios => return error.Unimplemented,
         else => @compileError("unsupported OS"),
     };
+    try spawnDetached(argv);
+}
+
+/// Spawn argv without a shell and without waiting for it. Output on
+/// stdout is ignored and output on stderr is logged as a warning. The
+/// child is reaped on a detached thread.
+pub fn spawnDetached(argv: []const []const u8) !void {
+    if (comptime builtin.target.os.tag == .ios) return error.Unimplemented;
+
+    var spawn_opts: std.process.SpawnOptions = .{ .argv = argv };
     // Ignore anything from stdout. This must be set before spawning the
     // process.
     spawn_opts.stdout = .ignore;
@@ -106,7 +116,7 @@ fn openThread(io: std.Io, exe_: std.process.Child) void {
                     error.EndOfStream => break,
                 },
             };
-            log.warn("open stderr={s}", .{std.mem.trimEnd(u8, line, "\n")});
+            log.warn("child stderr={s}", .{std.mem.trimEnd(u8, line, "\n")});
         }
     }
     _ = exe.wait(io) catch {};
