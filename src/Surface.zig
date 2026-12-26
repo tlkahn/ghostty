@@ -4622,7 +4622,7 @@ fn linkEditorArgv(
     self: *Surface,
     alloc: Allocator,
     target: link_target.Target,
-) Allocator.Error!?[]const []const u8 {
+) link_target.SplitError!?[]const []const u8 {
     const io = global.io();
     const editor: []const []const u8 = if (self.config.link_editor) |cmd| switch (cmd) {
         .direct => |v| direct: {

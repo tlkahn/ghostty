@@ -91,11 +91,6 @@ fn digits(s: []const u8) []const u8 {
     return s[0..n];
 }
 
-fn exists(io: std.Io, abs_path: []const u8) bool {
-    _ = std.Io.Dir.cwd().statFile(io, abs_path, .{}) catch return false;
-    return true;
-}
-
 /// Make path absolute and canonical, and check it exists. A `~/` prefix
 /// is replaced by home, and any other relative path is joined with pwd.
 /// The path is canonicalized by the filesystem, so `..` after a symlink
@@ -305,34 +300,117 @@ fn looksLikeText(data: []const u8, truncated: bool) bool {
     return false;
 }
 
-const ArgIterator = std.process.Args.IteratorGeneral(.{ .single_quotes = true });
+pub const SplitError = Allocator.Error || error{UnmatchedQuote};
 
-/// Split a command string into argv. Double and single quotes group
-/// words. If the whole string names an existing file (for example an
-/// unquoted path with spaces), it is used as the only argument.
-pub fn splitCommand(io: std.Io, alloc: Allocator, cmd: []const u8) Allocator.Error![]const []const u8 {
-    const trimmed = std.mem.trim(u8, cmd, &std.ascii.whitespace);
-    if (std.fs.path.isAbsolute(trimmed) and
-        std.mem.indexOfAny(u8, trimmed, &std.ascii.whitespace) != null and
-        exists(io, trimmed))
-    {
-        const argv = try alloc.alloc([]const u8, 1);
-        argv[0] = try alloc.dupe(u8, trimmed);
-        return argv;
-    }
-
-    const repaired: ?[]u8 = if (lostOuterQuotes(trimmed))
-        try std.mem.concat(alloc, u8, &.{ "\"", trimmed, "\"" })
-    else
-        null;
-    defer if (repaired) |r| alloc.free(r);
-
+/// Split s into words, like a POSIX shell but with no expansion. Unquoted
+/// whitespace separates words. Text in `'...'` is literal. In `"..."`,
+/// `\"` and `\\` stand for `"` and `\`, and any other backslash is kept.
+/// Outside quotes, `\x` stands for x. Quoted and unquoted parts next to
+/// each other make one word, and `""` or `''` alone is an empty word. A
+/// quote that is never closed is an error.
+pub fn tokenize(alloc: Allocator, s: []const u8) SplitError![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
-    errdefer list.deinit(alloc);
-    var it = try ArgIterator.init(alloc, repaired orelse trimmed);
-    defer it.deinit();
-    while (it.next()) |arg| try list.append(alloc, try alloc.dupe(u8, arg));
+    errdefer {
+        for (list.items) |w| alloc.free(w);
+        list.deinit(alloc);
+    }
+    var word: std.ArrayList(u8) = .empty;
+    defer word.deinit(alloc);
+    var in_word = false;
+
+    var i: usize = 0;
+    while (i < s.len) {
+        const ch = s[i];
+        if (std.ascii.isWhitespace(ch)) {
+            if (in_word) try list.append(alloc, try word.toOwnedSlice(alloc));
+            in_word = false;
+            i += 1;
+            continue;
+        }
+        in_word = true;
+        switch (ch) {
+            '\'' => {
+                const close = std.mem.indexOfScalarPos(u8, s, i + 1, '\'') orelse
+                    return error.UnmatchedQuote;
+                try word.appendSlice(alloc, s[i + 1 .. close]);
+                i = close + 1;
+            },
+            '"' => {
+                i += 1;
+                while (true) : (i += 1) {
+                    if (i >= s.len) return error.UnmatchedQuote;
+                    if (s[i] == '"') break;
+                    if (s[i] == '\\' and i + 1 < s.len and
+                        (s[i + 1] == '"' or s[i + 1] == '\\')) i += 1;
+                    try word.append(alloc, s[i]);
+                }
+                i += 1;
+            },
+            '\\' => {
+                // A trailing backslash is kept as is.
+                if (i + 1 < s.len) i += 1;
+                try word.append(alloc, s[i]);
+                i += 1;
+            },
+            else => {
+                try word.append(alloc, ch);
+                i += 1;
+            },
+        }
+    }
+    if (in_word) try list.append(alloc, try word.toOwnedSlice(alloc));
     return try list.toOwnedSlice(alloc);
+}
+
+/// Split a command string into argv with `tokenize`, after putting back
+/// outer quotes that the config reader stripped (see `lostOuterQuotes`).
+///
+/// The split always comes first. Only when its first word is not an
+/// executable file, or the string does not split, is the whole string
+/// used as the one argument, if it is an absolute path with whitespace
+/// that names an executable file (an unquoted path with spaces). So
+/// `/opt/ed -n` runs `/opt/ed` whenever that exists.
+///
+/// All memory is allocated with alloc: an arena is recommended.
+pub fn splitCommand(io: std.Io, alloc: Allocator, cmd: []const u8) SplitError![]const []const u8 {
+    const trimmed = std.mem.trim(u8, cmd, &std.ascii.whitespace);
+    const split = splitRepaired(alloc, trimmed);
+
+    if (std.fs.path.isAbsolute(trimmed) and
+        std.mem.indexOfAny(u8, trimmed, &std.ascii.whitespace) != null)
+    {
+        const split_runs = if (split) |argv|
+            argv.len > 0 and isExecutableFile(io, argv[0])
+        else |_|
+            false;
+        if (!split_runs and isExecutableFile(io, trimmed)) {
+            if (split) |argv| {
+                for (argv) |arg| alloc.free(arg);
+                alloc.free(argv);
+            } else |_| {}
+            const argv = try alloc.alloc([]const u8, 1);
+            argv[0] = try alloc.dupe(u8, trimmed);
+            return argv;
+        }
+    }
+    return split;
+}
+
+/// `tokenize`, after putting back outer quotes the config reader stripped.
+fn splitRepaired(alloc: Allocator, s: []const u8) SplitError![]const []const u8 {
+    if (!lostOuterQuotes(s)) return tokenize(alloc, s);
+    const repaired = try std.mem.concat(alloc, u8, &.{ "\"", s, "\"" });
+    defer alloc.free(repaired);
+    return tokenize(alloc, repaired);
+}
+
+/// True for a regular file (after symlinks) that we may execute.
+fn isExecutableFile(io: std.Io, path: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(io, path, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    cwd.access(io, path, .{ .execute = true }) catch return false;
+    return true;
 }
 
 /// Ghostty's config reader (`LineIterator` in src/cli/args.zig) strips
@@ -354,7 +432,7 @@ fn lostOuterQuotes(s: []const u8) bool {
 }
 
 /// The editor from `$VISUAL`, then `$EDITOR`, split into argv, or null.
-pub fn editorFromEnv(io: std.Io, alloc: Allocator, environ: std.process.Environ) Allocator.Error!?[]const []const u8 {
+pub fn editorFromEnv(io: std.Io, alloc: Allocator, environ: std.process.Environ) SplitError!?[]const []const u8 {
     var values: [2]?[]u8 = .{ null, null };
     defer for (values) |v| if (v) |value| alloc.free(value);
     for ([_][]const u8{ "VISUAL", "EDITOR" }, &values) |key, *out| {
@@ -373,7 +451,7 @@ pub fn editorFromValues(
     alloc: Allocator,
     visual: ?[]const u8,
     editor: ?[]const u8,
-) Allocator.Error!?[]const []const u8 {
+) SplitError!?[]const []const u8 {
     for ([_]?[]const u8{ visual, editor }) |maybe| {
         const value = maybe orelse continue;
         const argv = try splitCommand(io, alloc, value);
@@ -401,9 +479,10 @@ fn presetTemplate(editor0: []const u8) []const u8 {
 }
 
 /// Build the argv to open target in the editor. The position template is
-/// split like a command and `{path}`, `{line}` and `{column}` are replaced
-/// in each argument (line and column default to 1). Without a template, a
-/// preset is chosen by the editor's basename.
+/// split like a command (`tokenize`, with the same repair of stripped
+/// outer quotes) and `{path}`, `{line}` and `{column}` are replaced in each
+/// argument (line and column default to 1). Without a template, a preset
+/// is chosen by the editor's basename.
 ///
 /// All memory is allocated with alloc: an arena is recommended.
 pub fn editorArgv(
@@ -411,7 +490,7 @@ pub fn editorArgv(
     editor: []const []const u8,
     position_template: ?[]const u8,
     target: Target,
-) Allocator.Error![]const []const u8 {
+) SplitError![]const []const u8 {
     std.debug.assert(editor.len > 0);
     const template = position_template orelse presetTemplate(editor[0]);
 
@@ -423,9 +502,8 @@ pub fn editorArgv(
     var list: std.ArrayList([]const u8) = .empty;
     for (editor) |arg| try list.append(alloc, try alloc.dupe(u8, arg));
 
-    var it = try ArgIterator.init(alloc, template);
-    defer it.deinit();
-    while (it.next()) |arg| {
+    const words = try splitRepaired(alloc, std.mem.trim(u8, template, &std.ascii.whitespace));
+    for (words) |arg| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         var rest: []const u8 = arg;
         while (std.mem.indexOfScalar(u8, rest, '{')) |open| {
@@ -784,7 +862,11 @@ test "fromFileUri" {
 
 fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     testing.expectEqual(expected.len, actual.len) catch |err| {
-        std.debug.print("expected {any}\nactual   {any}\n", .{ expected, actual });
+        std.debug.print("expected:", .{});
+        for (expected) |e| std.debug.print(" [{s}]", .{e});
+        std.debug.print("\nactual:  ", .{});
+        for (actual) |a| std.debug.print(" [{s}]", .{a});
+        std.debug.print("\n", .{});
         return err;
     };
     for (expected, actual) |e, a| try testing.expectEqualStrings(e, a);
@@ -820,13 +902,82 @@ test "splitCommand" {
     try expectArgv(&.{ "code", "--opt=a b" }, try splitCommand(testing.io, alloc, "code --opt=\"a b\""));
     try expectArgv(&.{ "subl", "-n", "x" }, try splitCommand(testing.io, alloc, "subl -n \"x\""));
     try expectArgv(&.{ "/a b/ed", "-n" }, try splitCommand(testing.io, alloc, "\"/a b/ed\" -n"));
+}
 
-    // An unquoted path with spaces that exists is a single argument.
+test "tokenize: quote contexts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // A `'` inside double quotes does not end the group, and the reverse.
+    try expectArgv(&.{ "/John's Tools/ed", "-n" }, try tokenize(alloc, "\"/John's Tools/ed\" -n"));
+    try expectArgv(&.{"say \"hi\""}, try tokenize(alloc, "'say \"hi\"'"));
+    // Backslash escapes: any character outside quotes, `"` and `\` inside
+    // double quotes, none inside single quotes.
+    try expectArgv(&.{"a b"}, try tokenize(alloc, "a\\ b"));
+    try expectArgv(&.{"a\"b"}, try tokenize(alloc, "\"a\\\"b\""));
+    try expectArgv(&.{ "a\\b", "c\\d" }, try tokenize(alloc, "\"a\\\\b\" \"c\\d\""));
+    try expectArgv(&.{"a\\b"}, try tokenize(alloc, "'a\\b'"));
+    try expectArgv(&.{"a\\"}, try tokenize(alloc, "a\\"));
+    // Adjacent parts make one word; empty quotes make an empty word.
+    try expectArgv(&.{ "-gx y", "" }, try tokenize(alloc, "-g\"x y\" ''"));
+    try expectArgv(&.{ "a", "b" }, try tokenize(alloc, " \ta\t b\n"));
+    try expectArgv(&[_][]const u8{}, try tokenize(alloc, "  \t "));
+}
+
+test "tokenize: unmatched quote" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    try testing.expectError(error.UnmatchedQuote, tokenize(alloc, "\"a b"));
+    try testing.expectError(error.UnmatchedQuote, tokenize(alloc, "'a"));
+    try testing.expectError(error.UnmatchedQuote, tokenize(alloc, "\"a\\\""));
+    try testing.expectError(error.UnmatchedQuote, splitCommand(io, alloc, "ed 'x"));
+    try testing.expectError(error.UnmatchedQuote, editorFromValues(io, alloc, "subl 'x", "vim"));
+    try testing.expectError(error.UnmatchedQuote, editorArgv(alloc, &.{"ed"}, "'{path}", .{ .abs_path = "/a" }));
+}
+
+test "splitCommand: split first" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
     var td: TestDir = try .init();
     defer td.deinit();
-    try td.write("my editor", "");
-    const p = try td.abs(alloc, "my editor");
-    try expectArgv(&.{p}, try splitCommand(testing.io, alloc, p));
+    const exe: std.Io.Dir.CreateFileOptions = .{ .permissions = .executable_file };
+
+    // Both `ed` and `ed -n` are programs: the split wins.
+    try td.tmp.dir.writeFile(io, .{ .sub_path = "ed", .data = "", .flags = exe });
+    try td.tmp.dir.writeFile(io, .{ .sub_path = "ed -n", .data = "", .flags = exe });
+    try expectArgv(
+        &.{ try td.abs(alloc, "ed"), "-n" },
+        try splitCommand(io, alloc, try td.abs(alloc, "ed -n")),
+    );
+
+    // Only the whole string is a program: an unquoted path with spaces.
+    try td.tmp.dir.writeFile(io, .{ .sub_path = "my editor", .data = "", .flags = exe });
+    const mine = try td.abs(alloc, "my editor");
+    try expectArgv(&.{mine}, try splitCommand(io, alloc, mine));
+    try expectArgv(&.{mine}, try splitCommand(io, alloc, try std.fmt.allocPrint(alloc, "  {s} ", .{mine})));
+
+    // ...even if it does not split.
+    try td.tmp.dir.writeFile(io, .{ .sub_path = "John's ed", .data = "", .flags = exe });
+    const johns = try td.abs(alloc, "John's ed");
+    try expectArgv(&.{johns}, try splitCommand(io, alloc, johns));
+
+    // A whole path that is not executable, or is a folder, still splits.
+    try td.write("plain file", "");
+    try expectArgv(
+        &.{ try td.abs(alloc, "plain"), "file" },
+        try splitCommand(io, alloc, try td.abs(alloc, "plain file")),
+    );
+    try td.tmp.dir.createDir(io, "a dir", .default_dir);
+    try expectArgv(
+        &.{ try td.abs(alloc, "a"), "dir" },
+        try splitCommand(io, alloc, try td.abs(alloc, "a dir")),
+    );
 }
 
 test "editorArgv" {
@@ -862,6 +1013,12 @@ test "editorArgv" {
     try expectArgv(
         &.{ "nvim", "+1", "/p/a.md" },
         try editorArgv(alloc, &.{"nvim"}, "+{line} {path}", t0),
+    );
+
+    // A template whose outer quotes the config reader stripped.
+    try expectArgv(
+        &.{ "code", "-g", "/p/a b.md:12:5" },
+        try editorArgv(alloc, &.{"code"}, "-g\" \"{path}:{line}:{column}", t),
     );
 }
 

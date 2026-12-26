@@ -1510,9 +1510,13 @@ link: RepeatableLink = .{},
 /// open in the editor rather than being blocked.
 ///
 /// The value is a program and optional fixed arguments. Words are split on
-/// spaces, and double or single quotes group words. A bare name such as
-/// `subl` is looked up in Ghostty's own `PATH`, so an absolute path is the
-/// safest choice.
+/// spaces. Single quotes keep text as is, double quotes group words and
+/// allow `\"` and `\\` inside, and outside quotes a backslash escapes the
+/// next character (`\ ` for a space). A quote that is never closed is an
+/// error: no editor is used, the link goes to the system opener, and a
+/// warning is logged. The same rules apply to `$VISUAL` and `$EDITOR`. A
+/// bare name such as `subl` is looked up in Ghostty's own `PATH`, so an
+/// absolute path is the safest choice.
 ///
 /// Quoting: a path with spaces can be given in any of these forms:
 ///
@@ -1525,8 +1529,11 @@ link: RepeatableLink = .{},
 ///
 /// Ghostty's config reader removes the outer double quotes from any value
 /// that starts and ends with one, even when they belong to two different
-/// words (a known quirk that also affects `command`). `link-editor` detects
-/// this and puts them back, so the second form works here.
+/// words (a known quirk that also affects `command`). `link-editor` and
+/// `link-editor-position` detect this and put them back, so the second form
+/// works here. The first form arrives without quotes: the value is split
+/// first, and the whole value is used as one path only if the first word is
+/// not an executable file and the whole value is one.
 ///
 /// If this is not set, `$VISUAL` and then `$EDITOR` from Ghostty's own
 /// process environment are used. Apps started from the Dock or Finder on
@@ -4278,6 +4285,42 @@ test "link-editor: separately quoted words survive the config reader" {
     try testing.expectEqual(@as(usize, 2), argv.len);
     try testing.expectEqualStrings("/a b/ed", argv[0]);
     try testing.expectEqualStrings("--new-window", argv[1]);
+}
+
+test "link-editor-position: separately quoted words survive the config reader" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const data =
+        \\link-editor = code
+        \\link-editor-position = "-g" "{path}:{line}:{column}"
+        \\
+    ;
+    var reader: std.Io.Reader = .fixed(data);
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadReader(alloc, &reader, "/home/ghostty/.config/ghostty/config.ghostty");
+    try cfg.finalize();
+    try testing.expect(cfg._diagnostics.empty());
+
+    var arena: ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const link_target = internal_os.link_target;
+    const editor = try link_target.splitCommand(
+        testing.io,
+        arena.allocator(),
+        cfg.@"link-editor".?.shell,
+    );
+    const argv = try link_target.editorArgv(
+        arena.allocator(),
+        editor,
+        cfg.@"link-editor-position".?,
+        .{ .abs_path = "/p/a.md", .line = 12, .column = 5 },
+    );
+    try testing.expectEqual(@as(usize, 3), argv.len);
+    try testing.expectEqualStrings("code", argv[0]);
+    try testing.expectEqualStrings("-g", argv[1]);
+    try testing.expectEqualStrings("/p/a.md:12:5", argv[2]);
 }
 
 pub const OptionalFileAction = enum { loaded, not_found, @"error" };
