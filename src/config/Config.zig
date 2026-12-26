@@ -1509,12 +1509,13 @@ link: RepeatableLink = .{},
 /// A file counts as text if its extension is not a known media, document,
 /// archive, font, database or compiled type, and its first 8 KiB has no NUL
 /// byte and is valid UTF-8. Script files (`.py`, `.sh`, ...) open in the
-/// editor rather than being blocked. An existing file or folder that the
-/// editor does not take (images, audio, PDFs, folders, or any file when
-/// `link-editor` is not set or fails to start) goes to the system opener
-/// as its resolved absolute path, without the position: `report.pdf:12`
-/// opens `report.pdf`. URLs and text that names no existing file are passed
-/// on unchanged.
+/// editor rather than being blocked. When a matched path names an existing
+/// file or folder that the editor does not take (images, audio, PDFs,
+/// folders, or any file when `link-editor` is not set or fails to start),
+/// the system opener gets its resolved absolute path, without the position:
+/// `report.pdf:12` opens `report.pdf`. Matched URLs and text that names no
+/// existing file are passed on unchanged. OSC 8 links that the editor does
+/// not take are always passed on unchanged, with their original URI.
 ///
 /// The value is a program and optional fixed arguments. Words are split on
 /// spaces. Single quotes keep text as is, double quotes group words and
@@ -1540,6 +1541,12 @@ link: RepeatableLink = .{},
 /// works here. The first form arrives without quotes: the value is split
 /// first, and the whole value is used as one path only if the first word is
 /// not an executable file and the whole value is one.
+///
+/// The repair has one limit: a value whose first inner `"` comes right
+/// after a non-space and right before a space, such as
+/// `link-editor = code --profile=" Work"`, looks the same as a value that
+/// lost its outer quotes and is split wrongly (`code --profile=` and
+/// `Work`). Use single quotes there: `link-editor = code --profile=' Work'`.
 ///
 /// If this is not set, no editor is started and text files open with the
 /// system opener, as in upstream Ghostty. `$VISUAL` and `$EDITOR` are not
