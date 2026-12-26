@@ -209,14 +209,12 @@ test "spawnDetached: stdin from /dev/null" {
 
     // The child only compares its stdin with /dev/null and never reads it.
     // It writes the answer to a temporary file and renames it, so the file
-    // is never seen half written.
-    const script = try std.fmt.allocPrint(
-        alloc,
-        "if [ /dev/fd/0 -ef /dev/null ]; then echo null; else echo other; fi > '{0s}/out.tmp' && mv '{0s}/out.tmp' '{0s}/out'",
-        .{dir},
-    );
-    defer alloc.free(script);
-    try spawnDetached(&.{ "/bin/sh", "-c", script }, .{
+    // is never seen half written. The folder is passed as `$1`, so no
+    // character in its path can break the script.
+    const script =
+        "if [ /dev/fd/0 -ef /dev/null ]; then echo null; else echo other; fi " ++
+        "> \"$1/out.tmp\" && mv \"$1/out.tmp\" \"$1/out\"";
+    try spawnDetached(&.{ "/bin/sh", "-c", script, "sh", dir }, .{
         .log_stderr = false,
         .ignore_stdin = true,
     });
