@@ -4559,8 +4559,10 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
 
             if (target) |t| if (self.openInLinkEditor(t)) return true;
 
-            // Binaries and folders get the resolved absolute path (with any
-            // position suffix removed); anything else is passed on as is.
+            // An existing file or folder the editor did not take goes to the
+            // opener as its resolved absolute path, without the position
+            // (`report.pdf:12` opens `report.pdf`). Anything else is passed
+            // on as is.
             const url_to_open = if (target) |t| t.abs_path else str;
             try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
         },

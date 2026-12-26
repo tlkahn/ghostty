@@ -1508,9 +1508,13 @@ link: RepeatableLink = .{},
 ///
 /// A file counts as text if its extension is not a known media, document,
 /// archive, font, database or compiled type, and its first 8 KiB has no NUL
-/// byte and is valid UTF-8. Anything else (images, audio, PDFs, folders,
-/// URLs, missing files) is opened as before. Script files (`.py`, `.sh`, ...)
-/// open in the editor rather than being blocked.
+/// byte and is valid UTF-8. Script files (`.py`, `.sh`, ...) open in the
+/// editor rather than being blocked. An existing file or folder that the
+/// editor does not take (images, audio, PDFs, folders, or any file when no
+/// editor is found or it fails to start) goes to the system opener as its
+/// resolved absolute path, without the position: `report.pdf:12` opens
+/// `report.pdf`. URLs and text that names no existing file are passed on
+/// unchanged.
 ///
 /// The value is a program and optional fixed arguments. Words are split on
 /// spaces. Single quotes keep text as is, double quotes group words and

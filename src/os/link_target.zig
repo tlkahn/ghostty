@@ -6,7 +6,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
-const hostname = @import("hostname.zig");
 
 const log = std.log.scoped(.link_target);
 
@@ -193,10 +192,20 @@ pub fn isSchemeUrl(text: []const u8, schemes: []const []const u8) bool {
 /// and is left alone because OSC 7 uses it.
 fn isLocalHost(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
-    if (builtin.os.tag == .windows) return hostname.isLocal(host) catch false;
-    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const ours = std.posix.gethostname(&buf) catch return false;
-    return std.ascii.eqlIgnoreCase(host, ours);
+    switch (builtin.os.tag) {
+        .windows => {
+            const windows = @import("windows.zig");
+            var buf: [256:0]u8 = undefined;
+            var size: windows.DWORD = buf.len;
+            if (windows.exp.kernel32.GetComputerNameA(&buf, &size) == windows.FALSE) return false;
+            return std.ascii.eqlIgnoreCase(host, buf[0..size]);
+        },
+        else => {
+            var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            const ours = std.posix.gethostname(&buf) catch return false;
+            return std.ascii.eqlIgnoreCase(host, ours);
+        },
+    }
 }
 
 /// Parse a fragment that is exactly `L12`, `L12C5`, `12` or `12:5` (`L`
@@ -275,10 +284,15 @@ pub fn isTextFile(io: std.Io, path: []const u8) bool {
     const stat = file.stat(io) catch return false;
     if (stat.kind != .file) return false;
 
-    var buf: [8192]u8 = undefined;
+    // Read 3 bytes past 8 KiB, so that a character cut at the edge can be
+    // told apart from a byte that is invalid whatever follows it.
+    var buf: [sniff_len + 3]u8 = undefined;
     const n = file.readPositionalAll(io, &buf, 0) catch return false;
     return looksLikeText(buf[0..n], stat.size > n);
 }
+
+/// How much of a file `isTextFile` checks.
+const sniff_len = 8192;
 
 fn openForSniffing(io: std.Io, path: []const u8) !std.Io.File {
     switch (builtin.os.tag) {
@@ -294,22 +308,19 @@ fn openForSniffing(io: std.Io, path: []const u8) !std.Io.File {
     }
 }
 
-/// No NUL byte and valid UTF-8. If truncated, a multi-byte character cut
-/// off at the end is allowed.
+/// No NUL byte and valid UTF-8. If data was cut from a longer file, a
+/// character cut off at the end is allowed: it is enough that a prefix of
+/// at least `sniff_len` bytes, at most 3 bytes shorter than data, is valid.
 fn looksLikeText(data: []const u8, truncated: bool) bool {
     if (std.mem.indexOfScalar(u8, data, 0) != null) return false;
     if (std.unicode.utf8ValidateSlice(data)) return true;
     if (!truncated) return false;
 
-    // Find the start of the last character, at most 3 bytes back.
-    var back: usize = 1;
-    while (back <= 4 and back <= data.len) : (back += 1) {
-        const b = data[data.len - back];
-        if (b & 0xC0 == 0x80) continue; // continuation byte
-        const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
-        // The last character is complete, so the error is elsewhere.
-        if (len <= back) return false;
-        return std.unicode.utf8ValidateSlice(data[0 .. data.len - back]);
+    const shortest = @max(sniff_len, data.len -| 3);
+    var len = data.len;
+    while (len > shortest) {
+        len -= 1;
+        if (std.unicode.utf8ValidateSlice(data[0..len])) return true;
     }
     return false;
 }
@@ -775,6 +786,52 @@ test "isTextFile" {
         defer alloc.free(p);
         try testing.expect(!isTextFile(testing.io, p));
     }
+    // So is a file of a few bytes over 8 KiB, which fits in the read.
+    {
+        var buf: [8194]u8 = undefined;
+        @memset(&buf, 'a');
+        buf[8193] = 0xC3;
+        try td.write("over.txt", &buf);
+        const p = try td.abs(alloc, "over.txt");
+        defer alloc.free(p);
+        try testing.expect(!isTextFile(testing.io, p));
+    }
+    // A byte that can never start a character, at the edge, is not text:
+    // it is invalid whatever follows it.
+    for ([_]u8{ 0xC0, 0xC1, 0xF5, 0xFF }) |bad| {
+        var buf: [8192 + 16]u8 = undefined;
+        @memset(&buf, 'a');
+        buf[8191] = bad;
+        try td.write("bad-edge.txt", &buf);
+        const p = try td.abs(alloc, "bad-edge.txt");
+        defer alloc.free(p);
+        testing.expect(!isTextFile(testing.io, p)) catch |err| {
+            std.debug.print("byte 0x{X}\n", .{bad});
+            return err;
+        };
+    }
+    // An overlong pair across the edge is not text either.
+    {
+        var buf: [8192 + 16]u8 = undefined;
+        @memset(&buf, 'a');
+        buf[8191] = 0xC0;
+        buf[8192] = 0x80;
+        try td.write("overlong.txt", &buf);
+        const p = try td.abs(alloc, "overlong.txt");
+        defer alloc.free(p);
+        try testing.expect(!isTextFile(testing.io, p));
+    }
+    // A 4-byte character cut after 3 bytes at the edge is still text.
+    {
+        var buf: [8192 + 16]u8 = undefined;
+        @memset(&buf, 'a');
+        // U+1F600 is F0 9F 98 80.
+        @memcpy(buf[8192..8196], "\xF0\x9F\x98\x80");
+        try td.write("emoji.txt", &buf);
+        const p = try td.abs(alloc, "emoji.txt");
+        defer alloc.free(p);
+        try testing.expect(isTextFile(testing.io, p));
+    }
     // ...but a lone lead byte at the end of a short file is not.
     {
         try td.write("short.txt", "abc\xC3");
@@ -1088,9 +1145,25 @@ test "editorFromEnv" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // The test environment may or may not set an editor: if it does, the
-    // result is a non-empty argv.
-    if (try editorFromEnv(testing.io, alloc, testing.environ)) |argv| {
-        try testing.expect(argv.len > 0);
+    // On Windows the environment block cannot be made up.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const Case = struct { visual: ?[]const u8, editor: ?[]const u8, expected: ?[]const []const u8 };
+    const cases = [_]Case{
+        .{ .visual = "subl -w", .editor = "vim", .expected = &.{ "subl", "-w" } },
+        .{ .visual = null, .editor = "vim", .expected = &.{"vim"} },
+        .{ .visual = "", .editor = "vim", .expected = &.{"vim"} },
+        .{ .visual = null, .editor = null, .expected = null },
+    };
+    for (cases) |c| {
+        var map: std.process.Environ.Map = .init(alloc);
+        try map.put("HOME", "/home/x");
+        if (c.visual) |v| try map.put("VISUAL", v);
+        if (c.editor) |v| try map.put("EDITOR", v);
+        const environ: std.process.Environ = .{ .block = try map.createPosixBlock(alloc, .{}) };
+        const result = try editorFromEnv(testing.io, alloc, environ);
+        if (c.expected) |e| {
+            try expectArgv(e, result orelse return error.TestExpectedEditor);
+        } else try testing.expect(result == null);
     }
 }
