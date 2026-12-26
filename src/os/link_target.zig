@@ -457,20 +457,41 @@ fn lostOuterQuotes(s: []const u8) bool {
 }
 
 /// Position templates chosen by editor basename when none is configured.
-const presets = [_]struct { names: []const []const u8, template: []const u8 }{
+/// `colon_template`, if set, is used instead when the path contains a
+/// colon (see `hasPathColon`).
+const presets = [_]struct {
+    names: []const []const u8,
+    template: []const u8,
+    colon_template: ?[]const u8 = null,
+}{
     .{ .names = &.{ "subl", "sublime_text", "zed" }, .template = "{path}:{line}:{column}" },
-    .{ .names = &.{ "code", "code-insiders", "cursor", "codium", "windsurf" }, .template = "-g {path}:{line}:{column}" },
+    // VS Code's `-g` rejects a path that contains a colon, even without a
+    // position, and exits 0 with only a message on stderr. Pass such a
+    // path alone so the file at least opens.
+    .{
+        .names = &.{ "code", "code-insiders", "cursor", "codium", "windsurf" },
+        .template = "-g {path}:{line}:{column}",
+        .colon_template = "{path}",
+    },
     .{ .names = &.{ "emacs", "emacsclient" }, .template = "+{line}:{column} {path}" },
     .{ .names = &.{"mate"}, .template = "-l {line}:{column} {path}" },
     .{ .names = &.{"bbedit"}, .template = "+{line} {path}" },
 };
 
-fn presetTemplate(editor0: []const u8) []const u8 {
+fn presetTemplate(editor0: []const u8, abs_path: []const u8) []const u8 {
     const base = std.fs.path.basename(editor0);
     for (presets) |p| for (p.names) |name| {
-        if (std.mem.eql(u8, base, name)) return p.template;
+        if (!std.mem.eql(u8, base, name)) continue;
+        if (p.colon_template) |t| if (hasPathColon(abs_path)) return t;
+        return p.template;
     };
     return "{path}";
+}
+
+/// Whether path contains a colon other than a leading drive (`C:`).
+fn hasPathColon(path: []const u8) bool {
+    const start: usize = if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') 2 else 0;
+    return std.mem.indexOfScalarPos(u8, path, start, ':') != null;
 }
 
 /// Build the argv to open target in the editor. The position template is
@@ -487,7 +508,7 @@ pub fn editorArgv(
     target: Target,
 ) SplitError![]const []const u8 {
     std.debug.assert(editor.len > 0);
-    const template = position_template orelse presetTemplate(editor[0]);
+    const template = position_template orelse presetTemplate(editor[0], target.abs_path);
 
     var line_buf: [16]u8 = undefined;
     var col_buf: [16]u8 = undefined;
@@ -1091,5 +1112,40 @@ test "editorArgv" {
     try expectArgv(
         &.{ "code", "-g", "/p/a b.md:12:5" },
         try editorArgv(alloc, &.{"code"}, "-g\" \"{path}:{line}:{column}", t),
+    );
+}
+
+test "editorArgv: colon in path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // The VS Code presets drop `-g` and the position for a path with a
+    // colon, which `-g` rejects.
+    try expectArgv(
+        &.{ "code", "/p/notes:12.md" },
+        try editorArgv(alloc, &.{"code"}, null, .{ .abs_path = "/p/notes:12.md", .line = 12, .column = 5 }),
+    );
+    try expectArgv(
+        &.{ "/usr/local/bin/cursor", "-n", "/p/a:b.md" },
+        try editorArgv(alloc, &.{ "/usr/local/bin/cursor", "-n" }, null, .{ .abs_path = "/p/a:b.md" }),
+    );
+    // A drive colon is not a colon in the path.
+    try expectArgv(
+        &.{ "code", "-g", "C:\\p\\a.md:12:5" },
+        try editorArgv(alloc, &.{"code"}, null, .{ .abs_path = "C:\\p\\a.md", .line = 12, .column = 5 }),
+    );
+    try expectArgv(
+        &.{ "code", "C:\\p\\a:b.md" },
+        try editorArgv(alloc, &.{"code"}, null, .{ .abs_path = "C:\\p\\a:b.md", .line = 12, .column = 5 }),
+    );
+    // Other presets and explicit templates are unchanged.
+    try expectArgv(
+        &.{ "subl", "/p/notes:12.md:12:5" },
+        try editorArgv(alloc, &.{"subl"}, null, .{ .abs_path = "/p/notes:12.md", .line = 12, .column = 5 }),
+    );
+    try expectArgv(
+        &.{ "code", "-g", "/p/notes:12.md:12:5" },
+        try editorArgv(alloc, &.{"code"}, "-g {path}:{line}:{column}", .{ .abs_path = "/p/notes:12.md", .line = 12, .column = 5 }),
     );
 }

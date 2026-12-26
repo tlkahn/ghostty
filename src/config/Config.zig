@@ -1570,7 +1570,9 @@ link: RepeatableLink = .{},
 /// If this is not set, a preset is chosen by the editor's file name:
 ///
 ///   * `subl`, `zed`: `{path}:{line}:{column}`
-///   * `code`, `cursor`, `codium`: `-g {path}:{line}:{column}`
+///   * `code`, `cursor`, `codium`: `-g {path}:{line}:{column}`, or only
+///     `{path}` (line 1) when the path contains a `:`, which VS Code's
+///     `-g` rejects
 ///   * `emacs`, `emacsclient`: `+{line}:{column} {path}`
 ///   * `mate`: `-l {line}:{column} {path}`
 ///   * `bbedit`: `+{line} {path}`
