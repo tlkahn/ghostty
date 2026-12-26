@@ -4542,14 +4542,19 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
             });
             defer self.alloc.free(str);
 
+            // Scheme URLs such as `https://x.org:443` are never paths, even
+            // if a folder named `https:` exists.
             var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const target = try link_target.resolve(
-                global.io(),
-                self.alloc,
-                self.io.terminal.getPwd(),
-                if (std.mem.startsWith(u8, str, "~/")) linkHome(&home_buf) else null,
-                str,
-            );
+            const target = if (link_target.isSchemeUrl(str, &configpkg.url.schemes))
+                null
+            else
+                try link_target.resolve(
+                    global.io(),
+                    self.alloc,
+                    self.io.terminal.getPwd(),
+                    if (std.mem.startsWith(u8, str, "~/")) linkHome(&home_buf) else null,
+                    str,
+                );
             defer if (target) |t| t.deinit(self.alloc);
 
             if (target) |t| if (self.openInLinkEditor(t)) return true;

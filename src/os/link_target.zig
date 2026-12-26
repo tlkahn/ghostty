@@ -30,8 +30,9 @@ pub const Target = struct {
 };
 
 /// Split a trailing `:line[:column]` off of text. Only the last path
-/// component is searched, from the right. One trailing `:word` of letters
-/// (such as Ruby's `:in`) or a lone trailing `:` is dropped first. Then up
+/// component is searched, from the right. A trailing `:in` (from Ruby
+/// backtraces) or a lone trailing `:` is dropped first; any other trailing
+/// word means no position. Then up
 /// to two `:digits` fields are taken: two are line and column, one is the
 /// line. A last field that is not all digits, an overflow or a line of 0
 /// means no position. A column of 0 means no column.
@@ -42,7 +43,7 @@ pub fn splitPosition(text: []const u8) Position {
     var end = text.len;
     if (lastColon(text, last_start, end)) |c| {
         const word = text[c + 1 .. end];
-        if (allLetters(word)) end = c;
+        if (word.len == 0 or std.mem.eql(u8, word, "in")) end = c;
     }
 
     const c1 = lastColon(text, last_start, end) orelse return none;
@@ -69,12 +70,6 @@ pub fn splitPosition(text: []const u8) Position {
 fn lastColon(text: []const u8, start: usize, end: usize) ?usize {
     const i = std.mem.lastIndexOfScalar(u8, text[start..end], ':') orelse return null;
     return start + i;
-}
-
-/// True for an empty string or one of only ASCII letters.
-fn allLetters(s: []const u8) bool {
-    for (s) |ch| if (!std.ascii.isAlphabetic(ch)) return false;
-    return true;
 }
 
 /// Parse a non-empty field of only ASCII digits as a u32.
@@ -149,12 +144,15 @@ pub fn resolve(
 
 /// Resolve a `file:` URI with an empty, `localhost` or local hostname to
 /// an existing file or directory. The position comes from a `#L12`,
-/// `#L12C5` or `#12` fragment, or from a trailing `:12[:5]` on the path.
-/// Returns null for any other URI or if nothing exists.
+/// `#L12C5`, `#12` or `#12:5` fragment, or from a trailing `:12[:5]` on the
+/// path; any other fragment gives no position. Returns null for any other
+/// URI, for one with a query (the link is not just a file), or if nothing
+/// exists.
 pub fn fromFileUri(io: std.Io, alloc: Allocator, uri_text: []const u8) Allocator.Error!?Target {
     const uri = std.Uri.parse(uri_text) catch return null;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "file")) return null;
     if (uri.user != null or uri.password != null or uri.port != null) return null;
+    if (uri.query != null) return null;
 
     if (uri.host) |host_component| {
         var host_buf: [256]u8 = undefined;
@@ -181,6 +179,15 @@ pub fn fromFileUri(io: std.Io, alloc: Allocator, uri_text: []const u8) Allocator
     return target;
 }
 
+/// True if text starts with one of schemes (such as `https://`), ignoring
+/// case. Such links are URLs, never paths, so they are not resolved.
+pub fn isSchemeUrl(text: []const u8, schemes: []const []const u8) bool {
+    for (schemes) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(text, scheme)) return true;
+    }
+    return false;
+}
+
 /// True for `localhost` or this machine's hostname, ignoring case
 /// (hostnames are case-insensitive). `hostname.isLocal` is case-sensitive
 /// and is left alone because OSC 7 uses it.
@@ -192,18 +199,25 @@ fn isLocalHost(host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(host, ours);
 }
 
-/// Parse a `L12`, `L12C5` or `12` fragment. Only line and column are set.
+/// Parse a fragment that is exactly `L12`, `L12C5`, `12` or `12:5` (`L`
+/// and `C` in either case), with numbers above 0. Anything else, such as
+/// `#section`, gives no position. Only line and column are set.
 fn parseFragment(f: []const u8) Position {
+    const none: Position = .{ .path = "" };
     var s = f;
-    if (s.len > 0 and (s[0] == 'L' or s[0] == 'l')) s = s[1..];
-    const line_str = digits(s);
-    if (line_str.len == 0) return .{ .path = "" };
-    const line = std.fmt.parseInt(u32, line_str, 10) catch return .{ .path = "" };
-    s = s[line_str.len..];
-    var column: ?u32 = null;
-    if (s.len > 0 and (s[0] == 'C' or s[0] == 'c' or s[0] == ':')) {
-        column = std.fmt.parseInt(u32, digits(s[1..]), 10) catch null;
+    var sep: u8 = ':';
+    if (s.len > 0 and std.ascii.toUpper(s[0]) == 'L') {
+        s = s[1..];
+        sep = 'C';
     }
+    const line_str = digits(s);
+    const line = parseField(line_str) catch return none;
+    if (line == 0) return none;
+    s = s[line_str.len..];
+    if (s.len == 0) return .{ .path = "", .line = line };
+    if (std.ascii.toUpper(s[0]) != sep) return none;
+    const column = parseField(s[1..]) catch return none;
+    if (column == 0) return none;
     return .{ .path = "", .line = line, .column = column };
 }
 
@@ -567,6 +581,11 @@ test "splitPosition" {
     try expectPosition(.{ .path = "base.rb", .line = 35 }, splitPosition("base.rb:35:in"));
     try expectPosition(.{ .path = "x.ts", .line = 3, .column = 4 }, splitPosition("x.ts:3:4:in"));
     try expectPosition(.{ .path = "a.rb:in" }, splitPosition("a.rb:in"));
+    // Only `:in` is dropped: another word means no position.
+    try expectPosition(.{ .path = "report.md:12:backup" }, splitPosition("report.md:12:backup"));
+    try expectPosition(.{ .path = "report.md:12:IN" }, splitPosition("report.md:12:IN"));
+    try expectPosition(.{ .path = "a.rb", .line = 35 }, splitPosition("a.rb:35:in"));
+    try expectPosition(.{ .path = "a.py", .line = 3 }, splitPosition("a.py:3:"));
     try expectPosition(.{ .path = "x.ts", .line = 42, .column = 15 }, splitPosition("x.ts:42:15"));
     // Line 0 is no position; column 0 is no column.
     try expectPosition(.{ .path = "a.md:0" }, splitPosition("a.md:0"));
@@ -837,6 +856,20 @@ test "fromFileUri" {
         .{ .fmt = "file://{s}/a%20b.py#12", .path = ab, .line = 12 },
         .{ .fmt = "file://{s}/a%20b.py:12:5", .path = ab, .line = 12, .column = 5 },
         .{ .fmt = "file://{s}/c.md#section", .path = c },
+        .{ .fmt = "file://{s}/a%20b.py#12:5", .path = ab, .line = 12, .column = 5 },
+        .{ .fmt = "file://{s}/a%20b.py#l12c5", .path = ab, .line = 12, .column = 5 },
+        // A fragment that is not exactly a position gives none.
+        .{ .fmt = "file://{s}/c.md#L12abc", .path = c },
+        .{ .fmt = "file://{s}/c.md#L12C", .path = c },
+        .{ .fmt = "file://{s}/c.md#L0C0", .path = c },
+        .{ .fmt = "file://{s}/c.md#L12C0", .path = c },
+        .{ .fmt = "file://{s}/c.md#12x", .path = c },
+        .{ .fmt = "file://{s}/c.md#12C5", .path = c },
+        .{ .fmt = "file://{s}/c.md#L12:5", .path = c },
+        .{ .fmt = "file://{s}/c.md#L99999999999", .path = c },
+        // A query: not a plain file, so not an editor target.
+        .{ .fmt = "file://{s}/c.md?revision=2", .path = null },
+        .{ .fmt = "file://{s}/c.md?x#L3", .path = null },
         .{ .fmt = "FILE://{s}/c.md", .path = c },
         .{ .fmt = "file://otherhost.example{s}/c.md", .path = null },
         .{ .fmt = "file://{s}/missing.md", .path = null },
@@ -858,6 +891,19 @@ test "fromFileUri" {
         };
     }
     try testing.expect(try fromFileUri(testing.io, alloc, "not a uri") == null);
+}
+
+test "isSchemeUrl" {
+    const schemes: []const []const u8 = &.{ "https://", "http://", "mailto:", "file:" };
+    try testing.expect(isSchemeUrl("https://x.org:443", schemes));
+    try testing.expect(isSchemeUrl("HTTP://x", schemes));
+    try testing.expect(isSchemeUrl("mailto:a@b", schemes));
+    try testing.expect(isSchemeUrl("file:///a.md:3", schemes));
+    try testing.expect(!isSchemeUrl("notes:12", schemes));
+    try testing.expect(!isSchemeUrl("src/a.md:3", schemes));
+    try testing.expect(!isSchemeUrl("C:x", schemes));
+    try testing.expect(!isSchemeUrl("http:/x", schemes));
+    try testing.expect(!isSchemeUrl("", schemes));
 }
 
 fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {

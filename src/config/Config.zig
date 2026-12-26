@@ -1499,9 +1499,12 @@ link: RepeatableLink = .{},
 /// handing the link to the system opener. This applies to matched paths such
 /// as `src/main.zig`, `docs/a.md:12` or `lib/x.rb:35:7` (relative paths are
 /// joined with the terminal's working directory) and to OSC 8 `file://`
-/// hyperlinks whose host is empty, `localhost` or this machine. The position
-/// is taken from a `:line[:column]` suffix or, for OSC 8, from a `#L12`,
-/// `#L12C5` or `#12` fragment; it defaults to line 1, column 1.
+/// hyperlinks whose host is empty, `localhost` or this machine and that have
+/// no `?query`. The position is taken from a `:line[:column]` suffix (a
+/// trailing `:in` or `:` is ignored) or, for OSC 8, from a fragment that is
+/// exactly `#L12`, `#L12C5`, `#12` or `#12:5`; it defaults to line 1, column
+/// 1. Links that start with a URL scheme such as `https://` are never
+/// treated as paths.
 ///
 /// A file counts as text if its extension is not a known media, document,
 /// archive, font, database or compiled type, and its first 8 KiB has no NUL
