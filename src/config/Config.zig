@@ -1491,6 +1491,94 @@ link: RepeatableLink = .{},
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
 
+/// The editor used to open text files from clicked links. (Local patch, not
+/// in upstream Ghostty.)
+///
+/// When a clicked link resolves to an existing regular text file, Ghostty
+/// starts this editor directly (no shell) at the link's position instead of
+/// handing the link to the system opener. This applies to matched paths such
+/// as `src/main.zig`, `docs/a.md:12` or `lib/x.rb:35:7` (relative paths are
+/// joined with the terminal's working directory) and to OSC 8 `file://`
+/// hyperlinks whose host is empty, `localhost` or this machine and that have
+/// no `?query`. The position is taken from a `:line[:column]` suffix (a
+/// trailing `:in` or `:` is ignored) or, for OSC 8, from a fragment that is
+/// exactly `#L12`, `#L12C5`, `#12` or `#12:5`; it defaults to line 1, column
+/// 1. Links that start with a URL scheme such as `https://` are never
+/// treated as paths.
+///
+/// A file counts as text if its extension is not a known media, document,
+/// archive, font, database or compiled type, and its first 8 KiB has no NUL
+/// byte and is valid UTF-8. Script files (`.py`, `.sh`, ...) open in the
+/// editor rather than being blocked. When a matched path names an existing
+/// file or folder that the editor does not take (images, audio, PDFs,
+/// folders, or any file when `link-editor` is not set or fails to start),
+/// the system opener gets its resolved absolute path, without the position:
+/// `report.pdf:12` opens `report.pdf`. Matched URLs and text that names no
+/// existing file are passed on unchanged. OSC 8 links that the editor does
+/// not take are always passed on unchanged, with their original URI.
+///
+/// The value is a program and optional fixed arguments. Words are split on
+/// spaces. Single quotes keep text as is, double quotes group words and
+/// allow `\"` and `\\` inside, and outside quotes a backslash escapes the
+/// next character (`\ ` for a space). A quote that is never closed is an
+/// error: no editor is used, the link goes to the system opener, and a
+/// warning is logged. A bare name such as `subl` is looked up in Ghostty's
+/// own `PATH`, so an absolute path is the safest choice.
+///
+/// Quoting: a path with spaces can be given in any of these forms:
+///
+///   * the whole path in double quotes, with no arguments:
+///     `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"`
+///   * separately double-quoted words:
+///     `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" "-n"`
+///   * single-quoted words:
+///     `link-editor = '/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n`
+///
+/// Ghostty's config reader removes the outer double quotes from any value
+/// that starts and ends with one, even when they belong to two different
+/// words (a known quirk that also affects `command`). `link-editor` and
+/// `link-editor-position` detect this and put them back, so the second form
+/// works here. The first form arrives without quotes: the value is split
+/// first, and the whole value is used as one path only if the first word is
+/// not an executable file and the whole value is one.
+///
+/// The repair has one limit: a value whose first inner `"` comes right
+/// after a non-space and right before a space, such as
+/// `link-editor = code --profile=" Work"`, looks the same as a value that
+/// lost its outer quotes and is split wrongly (`code --profile=` and
+/// `Work`). Use single quotes there: `link-editor = code --profile=' Work'`.
+///
+/// If this is not set, no editor is started and text files open with the
+/// system opener, as in upstream Ghostty. `$VISUAL` and `$EDITOR` are not
+/// used: they usually name a terminal editor, which cannot run without a
+/// terminal.
+///
+/// Terminal editors (vim, nvim, helix) need a terminal. Use a wrapper that
+/// opens one, for example `link-editor = open -na Ghostty --args -e nvim`
+/// with `link-editor-position = +{line} {path}`. The editor's stdin is
+/// `/dev/null`, so a terminal editor set here without a wrapper cannot read
+/// from the terminal that launched Ghostty: it quits at once or waits in
+/// the background with no window.
+@"link-editor": ?Command = null,
+
+/// The arguments that pass the file and position to `link-editor`. They are
+/// appended after the editor's own arguments and split the same way. In each
+/// argument, `{path}` is replaced by the absolute file path, `{line}` by the
+/// line and `{column}` by the column (both default to 1). (Local patch, not
+/// in upstream Ghostty.)
+///
+/// If this is not set, a preset is chosen by the editor's file name:
+///
+///   * `subl`, `zed`: `{path}:{line}:{column}`
+///   * `code`, `cursor`, `codium`: `-g {path}:{line}:{column}`, or only
+///     `{path}` (line 1) when the path contains a `:`, which VS Code's
+///     `-g` rejects
+///   * `emacs`, `emacsclient`: `+{line}:{column} {path}`
+///   * `mate`: `-l {line}:{column} {path}`
+///   * `bbedit`: `+{line} {path}`
+///   * any other editor: `{path}`
+@"link-editor-position": ?[:0]const u8 = null,
+
 /// Whether to start the window in a maximized state. This setting applies
 /// to new windows and does not apply to tabs, splits, etc. However, this setting
 /// will apply to all new windows, not just the first one.
@@ -4190,6 +4278,66 @@ test "handle bom in config files" {
             cfg.@"abnormal-command-exit-runtime",
         );
     }
+}
+
+test "link-editor: separately quoted words survive the config reader" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const data = "link-editor = \"/a b/ed\" \"--new-window\"\n";
+    var reader: std.Io.Reader = .fixed(data);
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadReader(alloc, &reader, "/home/ghostty/.config/ghostty/config.ghostty");
+    try cfg.finalize();
+    try testing.expect(cfg._diagnostics.empty());
+
+    var arena: ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const argv = try internal_os.link_target.splitCommand(
+        testing.io,
+        arena.allocator(),
+        cfg.@"link-editor".?.shell,
+    );
+    try testing.expectEqual(@as(usize, 2), argv.len);
+    try testing.expectEqualStrings("/a b/ed", argv[0]);
+    try testing.expectEqualStrings("--new-window", argv[1]);
+}
+
+test "link-editor-position: separately quoted words survive the config reader" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const data =
+        \\link-editor = code
+        \\link-editor-position = "-g" "{path}:{line}:{column}"
+        \\
+    ;
+    var reader: std.Io.Reader = .fixed(data);
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadReader(alloc, &reader, "/home/ghostty/.config/ghostty/config.ghostty");
+    try cfg.finalize();
+    try testing.expect(cfg._diagnostics.empty());
+
+    var arena: ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const link_target = internal_os.link_target;
+    const editor = try link_target.splitCommand(
+        testing.io,
+        arena.allocator(),
+        cfg.@"link-editor".?.shell,
+    );
+    const argv = try link_target.editorArgv(
+        arena.allocator(),
+        editor,
+        cfg.@"link-editor-position".?,
+        .{ .abs_path = "/p/a.md", .line = 12, .column = 5 },
+    );
+    try testing.expectEqual(@as(usize, 3), argv.len);
+    try testing.expectEqualStrings("code", argv[0]);
+    try testing.expectEqualStrings("-g", argv[1]);
+    try testing.expectEqualStrings("/p/a.md:12:5", argv[2]);
 }
 
 pub const OptionalFileAction = enum { loaded, not_found, @"error" };
