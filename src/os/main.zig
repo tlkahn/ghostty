@@ -66,6 +66,7 @@ test {
     _ = edit;
     _ = i18n;
     _ = link_target;
+    _ = openpkg;
     _ = path;
     _ = uri;
     _ = shell;

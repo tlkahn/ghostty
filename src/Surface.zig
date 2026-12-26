@@ -4609,7 +4609,7 @@ fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
         target.line,
         target.column,
     });
-    internal_os.spawnDetached(argv) catch |err| {
+    internal_os.spawnDetached(argv, .{ .log_stderr = false }) catch |err| {
         log.warn("failed to start link editor err={}", .{err});
         return false;
     };
