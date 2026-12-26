@@ -24,9 +24,23 @@ const oni = @import("oniguruma");
 ///
 /// There are many complicated cases where these heuristics break down, but
 /// handling them well requires a non-regex approach.
-const url_schemes =
-    \\https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:
-;
+const url_schemes = url_schemes: {
+    var alternation: []const u8 = "";
+    for (schemes, 0..) |scheme, i| {
+        alternation = alternation ++ (if (i == 0) "" else "|") ++ scheme;
+    }
+    break :url_schemes alternation;
+};
+
+/// The scheme prefixes that the default regex matches as URLs. They are
+/// joined into a regex alternation, so they must have no regex special
+/// characters. (Local patch: exported so that clicked links with these
+/// prefixes are never treated as file paths.)
+pub const schemes = [_][]const u8{
+    "https://", "http://", "mailto:",   "ftp://",    "file:",
+    "ssh:",     "git://",  "ssh://",    "tel:",      "magnet:",
+    "ipfs://",  "ipns://", "gemini://", "gopher://", "news:",
+};
 
 const ipv6_url_pattern =
     \\(?:\[[:0-9a-fA-F]+(?:[:0-9a-fA-F]*)+\](?::[0-9]+)?)
