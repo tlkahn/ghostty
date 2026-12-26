@@ -77,7 +77,15 @@ pub fn spawnDetached(argv: []const []const u8) !void {
         // Non-snap releases don't need to alter the env.
         try std.process.spawn(global.io(), spawn_opts);
 
-    const thread = try std.Thread.spawn(.{}, openThread, .{ global.io(), exe });
+    // The child is running, so report success even if the reaper thread
+    // cannot start: failing here would make the caller open the link a
+    // second time with its fallback. Close the stderr pipe so the child
+    // never blocks writing to it; it stays a zombie until Ghostty exits.
+    const thread = std.Thread.spawn(.{}, openThread, .{ global.io(), exe }) catch |err| {
+        log.warn("failed to start reaper thread, child will not be reaped err={}", .{err});
+        if (exe.stderr) |stderr| stderr.close(global.io());
+        return;
+    };
     thread.detach();
 }
 

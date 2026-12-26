@@ -4542,10 +4542,12 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
             });
             defer self.alloc.free(str);
 
+            var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const target = try link_target.resolve(
                 global.io(),
                 self.alloc,
                 self.io.terminal.getPwd(),
+                if (std.mem.startsWith(u8, str, "~/")) linkHome(&home_buf) else null,
                 str,
             );
             defer if (target) |t| t.deinit(self.alloc);
@@ -4584,17 +4586,17 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
 /// Errors are logged and reported as false so the caller can fall back to
 /// the normal opener.
 fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
-    const io = global.io();
-    if (!link_target.isTextFile(io, target.abs_path)) return false;
-
     var arena: ArenaAllocator = .init(self.alloc);
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    // Find the editor first: with none, the file is not read at all.
     const argv = self.linkEditorArgv(alloc, target) catch |err| {
         log.warn("failed to build link editor command err={}", .{err});
         return false;
     } orelse return false;
+
+    if (!link_target.isTextFile(global.io(), target.abs_path)) return false;
 
     log.info("opening link in editor editor={s} path={s} line={?d} column={?d}", .{
         argv[0],
@@ -4607,6 +4609,13 @@ fn openInLinkEditor(self: *Surface, target: link_target.Target) bool {
         return false;
     };
     return true;
+}
+
+/// The user's home directory, for `~/` links, or null.
+fn linkHome(buf: []u8) ?[]const u8 {
+    var environ_map = global.environMap() catch return null;
+    defer environ_map.deinit();
+    return internal_os.home(global.io(), &environ_map, buf) catch null;
 }
 
 fn linkEditorArgv(

@@ -1510,12 +1510,23 @@ link: RepeatableLink = .{},
 /// open in the editor rather than being blocked.
 ///
 /// The value is a program and optional fixed arguments. Words are split on
-/// spaces, and double or single quotes group words, for example
-/// `'/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n`. An
-/// absolute path with spaces and no arguments can be given as is, e.g.
-/// `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"`.
-/// A bare name such as `subl` is looked up in Ghostty's own `PATH`, so an
-/// absolute path is the safest choice.
+/// spaces, and double or single quotes group words. A bare name such as
+/// `subl` is looked up in Ghostty's own `PATH`, so an absolute path is the
+/// safest choice.
+///
+/// Quoting: a path with spaces can be given in any of these forms:
+///
+///   * the whole path in double quotes, with no arguments:
+///     `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"`
+///   * separately double-quoted words:
+///     `link-editor = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" "-n"`
+///   * single-quoted words:
+///     `link-editor = '/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n`
+///
+/// Ghostty's config reader removes the outer double quotes from any value
+/// that starts and ends with one, even when they belong to two different
+/// words (a known quirk that also affects `command`). `link-editor` detects
+/// this and puts them back, so the second form works here.
 ///
 /// If this is not set, `$VISUAL` and then `$EDITOR` from Ghostty's own
 /// process environment are used. Apps started from the Dock or Finder on
@@ -4243,6 +4254,30 @@ test "handle bom in config files" {
             cfg.@"abnormal-command-exit-runtime",
         );
     }
+}
+
+test "link-editor: separately quoted words survive the config reader" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const data = "link-editor = \"/a b/ed\" \"--new-window\"\n";
+    var reader: std.Io.Reader = .fixed(data);
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadReader(alloc, &reader, "/home/ghostty/.config/ghostty/config.ghostty");
+    try cfg.finalize();
+    try testing.expect(cfg._diagnostics.empty());
+
+    var arena: ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const argv = try internal_os.link_target.splitCommand(
+        testing.io,
+        arena.allocator(),
+        cfg.@"link-editor".?.shell,
+    );
+    try testing.expectEqual(@as(usize, 2), argv.len);
+    try testing.expectEqualStrings("/a b/ed", argv[0]);
+    try testing.expectEqualStrings("--new-window", argv[1]);
 }
 
 pub const OptionalFileAction = enum { loaded, not_found, @"error" };

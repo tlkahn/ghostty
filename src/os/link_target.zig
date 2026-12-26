@@ -5,6 +5,7 @@
 //! Local patch (not upstream): see `link-editor` in Config.zig.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 const hostname = @import("hostname.zig");
 
 const log = std.log.scoped(.link_target);
@@ -29,26 +30,58 @@ pub const Target = struct {
 };
 
 /// Split a trailing `:line[:column]` off of text. Only the last path
-/// component is searched, for the first `:` followed by a digit. Any text
-/// after the line and column (such as Ruby's `:in`) is ignored.
+/// component is searched, from the right. One trailing `:word` of letters
+/// (such as Ruby's `:in`) or a lone trailing `:` is dropped first. Then up
+/// to two `:digits` fields are taken: two are line and column, one is the
+/// line. A last field that is not all digits, an overflow or a line of 0
+/// means no position. A column of 0 means no column.
 pub fn splitPosition(text: []const u8) Position {
+    const none: Position = .{ .path = text };
     const last_start = if (std.mem.lastIndexOfScalar(u8, text, '/')) |i| i + 1 else 0;
-    var i: usize = last_start;
-    const colon = while (std.mem.indexOfScalarPos(u8, text, i, ':')) |c| {
-        if (c + 1 < text.len and std.ascii.isDigit(text[c + 1])) break c;
-        i = c + 1;
-    } else return .{ .path = text };
-    if (colon == 0) return .{ .path = text };
 
-    const line_str = digits(text[colon + 1 ..]);
-    const line = std.fmt.parseInt(u32, line_str, 10) catch return .{ .path = text };
-    var result: Position = .{ .path = text[0..colon], .line = line };
-
-    const rest = text[colon + 1 + line_str.len ..];
-    if (rest.len >= 2 and rest[0] == ':' and std.ascii.isDigit(rest[1])) {
-        result.column = std.fmt.parseInt(u32, digits(rest[1..]), 10) catch null;
+    var end = text.len;
+    if (lastColon(text, last_start, end)) |c| {
+        const word = text[c + 1 .. end];
+        if (allLetters(word)) end = c;
     }
-    return result;
+
+    const c1 = lastColon(text, last_start, end) orelse return none;
+    const f1 = text[c1 + 1 .. end];
+    const n1 = parseField(f1) catch return none;
+
+    // A second field before the first makes line:column.
+    if (lastColon(text, last_start, c1)) |c2| {
+        if (parseField(text[c2 + 1 .. c1])) |n2| {
+            if (c2 == last_start or n2 == 0) return none;
+            return .{
+                .path = text[0..c2],
+                .line = n2,
+                .column = if (n1 == 0) null else n1,
+            };
+        } else |_| {}
+    }
+
+    if (c1 == last_start or n1 == 0) return none;
+    return .{ .path = text[0..c1], .line = n1 };
+}
+
+/// The last `:` in text[start..end], as an index into text.
+fn lastColon(text: []const u8, start: usize, end: usize) ?usize {
+    const i = std.mem.lastIndexOfScalar(u8, text[start..end], ':') orelse return null;
+    return start + i;
+}
+
+/// True for an empty string or one of only ASCII letters.
+fn allLetters(s: []const u8) bool {
+    for (s) |ch| if (!std.ascii.isAlphabetic(ch)) return false;
+    return true;
+}
+
+/// Parse a non-empty field of only ASCII digits as a u32.
+fn parseField(s: []const u8) error{Invalid}!u32 {
+    if (s.len == 0) return error.Invalid;
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return error.Invalid;
+    return std.fmt.parseInt(u32, s, 10) catch error.Invalid;
 }
 
 /// The leading run of ASCII digits in s.
@@ -63,35 +96,60 @@ fn exists(io: std.Io, abs_path: []const u8) bool {
     return true;
 }
 
-/// Make path absolute (joined with pwd if relative) and check it exists.
-/// Returns an owned path or null.
-fn existingAbs(io: std.Io, alloc: Allocator, pwd: ?[]const u8, path: []const u8) Allocator.Error!?[]u8 {
+/// Make path absolute and canonical, and check it exists. A `~/` prefix
+/// is replaced by home, and any other relative path is joined with pwd.
+/// The path is canonicalized by the filesystem, so `..` after a symlink
+/// goes to the symlink target's parent. Returns an owned path or null.
+fn existingAbs(
+    io: std.Io,
+    alloc: Allocator,
+    pwd: ?[]const u8,
+    home: ?[]const u8,
+    path: []const u8,
+) Allocator.Error!?[]u8 {
     if (path.len == 0) return null;
-    const abs = if (std.fs.path.isAbsolute(path))
-        try std.fs.path.resolve(alloc, &.{path})
+    const joined = if (std.mem.startsWith(u8, path, "~/"))
+        try std.fs.path.join(alloc, &.{ home orelse return null, path[2..] })
+    else if (std.fs.path.isAbsolute(path))
+        try alloc.dupe(u8, path)
     else
-        try std.fs.path.resolve(alloc, &.{ pwd orelse return null, path });
-    if (exists(io, abs)) return abs;
-    alloc.free(abs);
-    return null;
+        try std.fs.path.join(alloc, &.{ pwd orelse return null, path });
+    defer alloc.free(joined);
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, joined, &buf) catch return null;
+    return try alloc.dupe(u8, buf[0..n]);
 }
 
-/// Resolve link text to an existing file or directory. The full text is
-/// tried first (so a file with a `:` in its name wins), then the text with
-/// a `:line[:column]` suffix removed. Relative text is joined with `pwd`.
-/// Returns null if nothing exists.
+/// Resolve link text to an existing file or directory. In order, this
+/// tries the full text (so a file with a `:` in its name wins), then the
+/// text with a `:line[:column]` suffix removed, then, for `path:N:M`, the
+/// file `path:N` at line M. `~/` is replaced by home and other relative
+/// text is joined with `pwd`. Returns null if nothing exists.
 pub fn resolve(
     io: std.Io,
     alloc: Allocator,
     pwd: ?[]const u8,
+    home: ?[]const u8,
     text: []const u8,
 ) Allocator.Error!?Target {
-    if (try existingAbs(io, alloc, pwd, text)) |abs| return .{ .abs_path = abs };
+    if (try existingAbs(io, alloc, pwd, home, text)) |abs| return .{ .abs_path = abs };
 
     const pos = splitPosition(text);
     if (pos.line == null) return null;
-    const abs = try existingAbs(io, alloc, pwd, pos.path) orelse return null;
-    return .{ .abs_path = abs, .line = pos.line, .column = pos.column };
+    if (try existingAbs(io, alloc, pwd, home, pos.path)) |abs| {
+        return .{ .abs_path = abs, .line = pos.line, .column = pos.column };
+    }
+
+    // `notes:12:5` may be line 5 of the file `notes:12`.
+    if (pos.column) |column| {
+        const line_start = pos.path.len + 1;
+        const file = text[0 .. line_start + digits(text[line_start..]).len];
+        if (try existingAbs(io, alloc, pwd, home, file)) |abs| {
+            return .{ .abs_path = abs, .line = column };
+        }
+    }
+    return null;
 }
 
 /// Resolve a `file:` URI with an empty, `localhost` or local hostname to
@@ -106,7 +164,7 @@ pub fn fromFileUri(io: std.Io, alloc: Allocator, uri_text: []const u8) Allocator
     if (uri.host) |host_component| {
         var host_buf: [256]u8 = undefined;
         const host = host_component.toRaw(&host_buf) catch return null;
-        if (host.len > 0 and !(hostname.isLocal(host) catch false)) return null;
+        if (host.len > 0 and !isLocalHost(host)) return null;
     }
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -120,12 +178,23 @@ pub fn fromFileUri(io: std.Io, alloc: Allocator, uri_text: []const u8) Allocator
         break :frag parseFragment(f);
     };
 
-    var target = try resolve(io, alloc, null, path) orelse return null;
+    var target = try resolve(io, alloc, null, null, path) orelse return null;
     if (frag.line != null) {
         target.line = frag.line;
         target.column = frag.column;
     }
     return target;
+}
+
+/// True for `localhost` or this machine's hostname, ignoring case
+/// (hostnames are case-insensitive). `hostname.isLocal` is case-sensitive
+/// and is left alone because OSC 7 uses it.
+fn isLocalHost(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (builtin.os.tag == .windows) return hostname.isLocal(host) catch false;
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const ours = std.posix.gethostname(&buf) catch return false;
+    return std.ascii.eqlIgnoreCase(host, ours);
 }
 
 /// Parse a `L12`, `L12C5` or `12` fragment. Only line and column are set.
@@ -181,17 +250,39 @@ fn hasNonTextExtension(path: []const u8) bool {
 /// Returns true if the path is a regular file that looks like text: its
 /// extension is not a known non-text type, and its first 8 KiB has no NUL
 /// byte and is valid UTF-8.
+///
+/// The path is checked to be a regular file before it is opened, so a
+/// FIFO or device is never opened (opening a FIFO blocks until a writer
+/// appears). On POSIX it is opened non-blocking, and checked again after
+/// opening in case it was swapped in between.
 pub fn isTextFile(io: std.Io, path: []const u8) bool {
     if (hasNonTextExtension(path)) return false;
 
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    const path_stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    if (path_stat.kind != .file) return false;
+
+    const file = openForSniffing(io, path) catch return false;
     defer file.close(io);
     const stat = file.stat(io) catch return false;
     if (stat.kind != .file) return false;
 
     var buf: [8192]u8 = undefined;
     const n = file.readPositionalAll(io, &buf, 0) catch return false;
-    return looksLikeText(buf[0..n], n == buf.len);
+    return looksLikeText(buf[0..n], stat.size > n);
+}
+
+fn openForSniffing(io: std.Io, path: []const u8) !std.Io.File {
+    switch (builtin.os.tag) {
+        .windows, .wasi => return std.Io.Dir.cwd().openFile(io, path, .{}),
+        else => {
+            const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
+                .ACCMODE = .RDONLY,
+                .NONBLOCK = true,
+                .CLOEXEC = true,
+            }, 0);
+            return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        },
+    }
 }
 
 /// No NUL byte and valid UTF-8. If truncated, a multi-byte character cut
@@ -230,22 +321,61 @@ pub fn splitCommand(io: std.Io, alloc: Allocator, cmd: []const u8) Allocator.Err
         return argv;
     }
 
+    const repaired: ?[]u8 = if (lostOuterQuotes(trimmed))
+        try std.mem.concat(alloc, u8, &.{ "\"", trimmed, "\"" })
+    else
+        null;
+    defer if (repaired) |r| alloc.free(r);
+
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(alloc);
-    var it = try ArgIterator.init(alloc, trimmed);
+    var it = try ArgIterator.init(alloc, repaired orelse trimmed);
     defer it.deinit();
     while (it.next()) |arg| try list.append(alloc, try alloc.dupe(u8, arg));
     return try list.toOwnedSlice(alloc);
 }
 
+/// Ghostty's config reader (`LineIterator` in src/cli/args.zig) strips
+/// the outer `"` from any value that starts and ends with one, even when
+/// they belong to two different words. So `"/a b/ed" "--new-window"`
+/// arrives here as `/a b/ed" "--new-window`. Detect that damage: an even
+/// number of `"`, the first of which closes a word (a non-space before it,
+/// a space or the end after it). An intact value never has a closing
+/// quote first. The caller puts the outer quotes back.
+///
+/// TODO: the real fix belongs in `LineIterator`: strip the outer quotes
+/// only when the value has no inner `"`. That also fixes Ghostty's
+/// `command` option, which has the same problem.
+fn lostOuterQuotes(s: []const u8) bool {
+    if (std.mem.count(u8, s, "\"") % 2 != 0) return false;
+    const first = std.mem.indexOfScalar(u8, s, '"') orelse return false;
+    if (first == 0 or std.ascii.isWhitespace(s[first - 1])) return false;
+    return first + 1 == s.len or std.ascii.isWhitespace(s[first + 1]);
+}
+
 /// The editor from `$VISUAL`, then `$EDITOR`, split into argv, or null.
 pub fn editorFromEnv(io: std.Io, alloc: Allocator, environ: std.process.Environ) Allocator.Error!?[]const []const u8 {
-    for ([_][]const u8{ "VISUAL", "EDITOR" }) |key| {
-        const value = environ.getAlloc(alloc, key) catch |err| switch (err) {
+    var values: [2]?[]u8 = .{ null, null };
+    defer for (values) |v| if (v) |value| alloc.free(value);
+    for ([_][]const u8{ "VISUAL", "EDITOR" }, &values) |key, *out| {
+        out.* = environ.getAlloc(alloc, key) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
+            else => null,
         };
-        defer alloc.free(value);
+    }
+    return editorFromValues(io, alloc, values[0], values[1]);
+}
+
+/// The editor from the values of `$VISUAL` and `$EDITOR`, split into
+/// argv, or null. An unset or blank `$VISUAL` falls back to `$EDITOR`.
+pub fn editorFromValues(
+    io: std.Io,
+    alloc: Allocator,
+    visual: ?[]const u8,
+    editor: ?[]const u8,
+) Allocator.Error!?[]const []const u8 {
+    for ([_]?[]const u8{ visual, editor }) |maybe| {
+        const value = maybe orelse continue;
         const argv = try splitCommand(io, alloc, value);
         if (argv.len > 0) return argv;
         alloc.free(argv);
@@ -350,6 +480,19 @@ test "splitPosition" {
     try expectPosition(.{ .path = ":12" }, splitPosition(":12"));
     // Overflow: no position.
     try expectPosition(.{ .path = "a.md:99999999999" }, splitPosition("a.md:99999999999"));
+    try expectPosition(.{ .path = "a.py:12:99999999999" }, splitPosition("a.py:12:99999999999"));
+    // A field that is not all digits: no position.
+    try expectPosition(.{ .path = "report:2026.md" }, splitPosition("report:2026.md"));
+    try expectPosition(.{ .path = "a.py:12abc" }, splitPosition("a.py:12abc"));
+    try expectPosition(.{ .path = "report:2026.md", .line = 12 }, splitPosition("report:2026.md:12"));
+    // One trailing word or lone colon is dropped.
+    try expectPosition(.{ .path = "base.rb", .line = 35 }, splitPosition("base.rb:35:in"));
+    try expectPosition(.{ .path = "x.ts", .line = 3, .column = 4 }, splitPosition("x.ts:3:4:in"));
+    try expectPosition(.{ .path = "a.rb:in" }, splitPosition("a.rb:in"));
+    try expectPosition(.{ .path = "x.ts", .line = 42, .column = 15 }, splitPosition("x.ts:42:15"));
+    // Line 0 is no position; column 0 is no column.
+    try expectPosition(.{ .path = "a.md:0" }, splitPosition("a.md:0"));
+    try expectPosition(.{ .path = "a.md", .line = 3 }, splitPosition("a.md:3:0"));
 }
 
 const TestDir = struct {
@@ -408,26 +551,77 @@ test "resolve" {
     defer alloc.free(sub);
 
     // Relative
-    try expectTarget(a, null, null, try resolve(testing.io, alloc, td.path, "a.md"));
-    try expectTarget(a, 1, null, try resolve(testing.io, alloc, td.path, "a.md:1"));
-    try expectTarget(a, 12, 5, try resolve(testing.io, alloc, td.path, "a.md:12:5"));
-    try expectTarget(a, null, null, try resolve(testing.io, alloc, td.path, "./sub/../a.md"));
+    try expectTarget(a, null, null, try resolve(testing.io, alloc, td.path, null, "a.md"));
+    try expectTarget(a, 1, null, try resolve(testing.io, alloc, td.path, null, "a.md:1"));
+    try expectTarget(a, 12, 5, try resolve(testing.io, alloc, td.path, null, "a.md:12:5"));
+    try expectTarget(a, null, null, try resolve(testing.io, alloc, td.path, null, "./sub/../a.md"));
     // Absolute, pwd ignored
-    try expectTarget(a, null, null, try resolve(testing.io, alloc, null, a));
+    try expectTarget(a, null, null, try resolve(testing.io, alloc, null, null, a));
     {
         const with_line = try std.fmt.allocPrint(alloc, "{s}:3", .{a});
         defer alloc.free(with_line);
-        try expectTarget(a, 3, null, try resolve(testing.io, alloc, "/nonexistent", with_line));
+        try expectTarget(a, 3, null, try resolve(testing.io, alloc, "/nonexistent", null, with_line));
     }
     // A real file with a colon in its name wins.
-    try expectTarget(b, null, null, try resolve(testing.io, alloc, td.path, "b.py:3"));
+    try expectTarget(b, null, null, try resolve(testing.io, alloc, td.path, null, "b.py:3"));
     // Directories resolve too.
-    try expectTarget(sub, null, null, try resolve(testing.io, alloc, td.path, "sub"));
+    try expectTarget(sub, null, null, try resolve(testing.io, alloc, td.path, null, "sub"));
     // Missing
-    try testing.expect(try resolve(testing.io, alloc, td.path, "nope/missing.md:4") == null);
-    try testing.expect(try resolve(testing.io, alloc, td.path, "https://ghostty.org") == null);
+    try testing.expect(try resolve(testing.io, alloc, td.path, null, "nope/missing.md:4") == null);
+    try testing.expect(try resolve(testing.io, alloc, td.path, null, "https://ghostty.org") == null);
     // Relative with no pwd
-    try testing.expect(try resolve(testing.io, alloc, null, "a.md") == null);
+    try testing.expect(try resolve(testing.io, alloc, null, null, "a.md") == null);
+}
+
+test "resolve: colons in names" {
+    const alloc = testing.allocator;
+    var td: TestDir = try .init();
+    defer td.deinit();
+    try td.write("notes:12", "n\n");
+    try td.write("report:2026.md", "r\n");
+
+    const notes = try td.abs(alloc, "notes:12");
+    defer alloc.free(notes);
+    const report = try td.abs(alloc, "report:2026.md");
+    defer alloc.free(report);
+
+    // path:N is the file, the last field is the line.
+    try expectTarget(notes, 5, null, try resolve(testing.io, alloc, td.path, null, "notes:12:5"));
+    try expectTarget(notes, null, null, try resolve(testing.io, alloc, td.path, null, "notes:12"));
+    try expectTarget(report, null, null, try resolve(testing.io, alloc, td.path, null, "report:2026.md"));
+    try expectTarget(report, 12, null, try resolve(testing.io, alloc, td.path, null, "report:2026.md:12"));
+    try expectTarget(report, 12, 3, try resolve(testing.io, alloc, td.path, null, "report:2026.md:12:3"));
+}
+
+test "resolve: .. follows symlinks" {
+    const alloc = testing.allocator;
+    var td: TestDir = try .init();
+    defer td.deinit();
+    // link -> real/inner, so link/.. is real, not the top directory.
+    try td.tmp.dir.createDirPath(testing.io, "real/inner");
+    try td.write("real/f.md", "real\n");
+    try td.write("f.md", "decoy\n");
+    try td.tmp.dir.symLink(testing.io, "real/inner", "link", .{ .is_directory = true });
+
+    const real_f = try td.abs(alloc, "real/f.md");
+    defer alloc.free(real_f);
+    try expectTarget(real_f, 4, null, try resolve(testing.io, alloc, td.path, null, "link/../f.md:4"));
+}
+
+test "resolve: home" {
+    const alloc = testing.allocator;
+    var td: TestDir = try .init();
+    defer td.deinit();
+    try td.write("a.md", "a\n");
+    const a = try td.abs(alloc, "a.md");
+    defer alloc.free(a);
+
+    try expectTarget(a, 3, null, try resolve(testing.io, alloc, "/nonexistent", td.path, "~/a.md:3"));
+    try expectTarget(a, null, null, try resolve(testing.io, alloc, null, td.path, "~/a.md"));
+    // No home: not resolved, even if pwd has a `~` folder.
+    try td.tmp.dir.createDir(testing.io, "~", .default_dir);
+    try td.write("~/a.md", "tilde\n");
+    try testing.expect(try resolve(testing.io, alloc, td.path, null, "~/a.md:3") == null);
 }
 
 test "isTextFile" {
@@ -473,6 +667,17 @@ test "isTextFile" {
         defer alloc.free(p);
         try testing.expect(isTextFile(testing.io, p));
     }
+    // A file of exactly 8 KiB is read whole: a cut-off last character
+    // makes it not text.
+    {
+        var buf: [8192]u8 = undefined;
+        @memset(&buf, 'a');
+        buf[8191] = 0xC3;
+        try td.write("exact.txt", &buf);
+        const p = try td.abs(alloc, "exact.txt");
+        defer alloc.free(p);
+        try testing.expect(!isTextFile(testing.io, p));
+    }
     // ...but a lone lead byte at the end of a short file is not.
     {
         try td.write("short.txt", "abc\xC3");
@@ -488,6 +693,41 @@ test "isTextFile" {
         defer alloc.free(p);
         try testing.expect(!isTextFile(testing.io, p));
     }
+}
+
+test "isTextFile: a FIFO is not opened" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const alloc = testing.allocator;
+    var td: TestDir = try .init();
+    defer td.deinit();
+    const p = try std.fs.path.joinZ(alloc, &.{ td.path, "pipe.txt" });
+    defer alloc.free(p);
+    try testing.expectEqual(@as(c_int, 0), c.mkfifo(p, 0o600));
+    // Opening a FIFO for reading blocks until a writer appears: this
+    // must return at once.
+    try testing.expect(!isTextFile(testing.io, p));
+}
+
+test "isLocalHost" {
+    try testing.expect(isLocalHost("localhost"));
+    try testing.expect(isLocalHost("LOCALHOST"));
+    try testing.expect(!isLocalHost("not-the-local-hostname.example"));
+    if (builtin.os.tag == .windows) return;
+
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const ours = try std.posix.gethostname(&buf);
+    try testing.expect(isLocalHost(ours));
+    // The same name in a different case.
+    var swapped_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const swapped = swapped_buf[0..ours.len];
+    for (ours, swapped) |ch, *out| out.* = if (std.ascii.isUpper(ch))
+        std.ascii.toLower(ch)
+    else
+        std.ascii.toUpper(ch);
+    try testing.expect(isLocalHost(swapped));
 }
 
 test "fromFileUri" {
@@ -511,6 +751,7 @@ test "fromFileUri" {
     const cases = [_]Case{
         .{ .fmt = "file://{s}/c.md", .path = c },
         .{ .fmt = "file://localhost{s}/c.md", .path = c },
+        .{ .fmt = "file://LOCALHOST{s}/c.md", .path = c },
         .{ .fmt = "file:{s}/c.md", .path = c },
         .{ .fmt = "file://{s}/a%20b.py", .path = ab },
         .{ .fmt = "file://{s}/a%20b.py#L12", .path = ab, .line = 12 },
@@ -565,6 +806,21 @@ test "splitCommand" {
         try splitCommand(testing.io, alloc, "'/Applications/Sublime Text.app/subl'"),
     );
 
+    // Ghostty's config reader strips the outer quotes from
+    // `"/a b/ed" "--new-window"`: they are put back.
+    try expectArgv(
+        &.{ "/a b/ed", "--new-window" },
+        try splitCommand(testing.io, alloc, "/a b/ed\" \"--new-window"),
+    );
+    try expectArgv(
+        &.{ "/a b/ed", "-n", "x y" },
+        try splitCommand(testing.io, alloc, "/a b/ed\" \"-n\" \"x y"),
+    );
+    // Quotes that do not close a word are left alone.
+    try expectArgv(&.{ "code", "--opt=a b" }, try splitCommand(testing.io, alloc, "code --opt=\"a b\""));
+    try expectArgv(&.{ "subl", "-n", "x" }, try splitCommand(testing.io, alloc, "subl -n \"x\""));
+    try expectArgv(&.{ "/a b/ed", "-n" }, try splitCommand(testing.io, alloc, "\"/a b/ed\" -n"));
+
     // An unquoted path with spaces that exists is a single argument.
     var td: TestDir = try .init();
     defer td.deinit();
@@ -607,6 +863,21 @@ test "editorArgv" {
         &.{ "nvim", "+1", "/p/a.md" },
         try editorArgv(alloc, &.{"nvim"}, "+{line} {path}", t0),
     );
+}
+
+test "editorFromValues" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    try expectArgv(&.{"subl"}, (try editorFromValues(io, alloc, "subl", "vim")).?);
+    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, "", "vim")).?);
+    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, "   ", "vim")).?);
+    try expectArgv(&.{"vim"}, (try editorFromValues(io, alloc, null, "vim")).?);
+    try expectArgv(&.{ "code", "-w", "-n" }, (try editorFromValues(io, alloc, "code -w -n", null)).?);
+    try testing.expect(try editorFromValues(io, alloc, null, null) == null);
+    try testing.expect(try editorFromValues(io, alloc, "", "") == null);
 }
 
 test "editorFromEnv" {
